@@ -133,10 +133,14 @@ def test_run_installs_windows_selector_policy_only_on_win32(monkeypatch, isolate
 
     monkeypatch.setattr(asyncio, "run", fake_asyncio_run)
     monkeypatch.setattr(asyncio, "set_event_loop_policy", applied.append)
+    # The policy class only exists on Windows builds of CPython; stub it so the
+    # simulated win32 branch runs on every OS.
+    selector_policy = object()
+    monkeypatch.setattr(asyncio, "WindowsSelectorEventLoopPolicy", lambda: selector_policy, raising=False)
 
     monkeypatch.setattr(cli.sys, "platform", "win32")
     cli.run()
-    assert len(applied) == 1
+    assert applied == [selector_policy]
 
     applied.clear()
     monkeypatch.setattr(cli.sys, "platform", "darwin")
