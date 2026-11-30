@@ -18,7 +18,6 @@ from leadgen import config
 from leadgen.auth import passwords, rate_limit, recovery, tokens
 from leadgen.auth.errors import (
     AccountDisabled,
-    AccountLocked,
     InvalidCredentials,
     InvalidRecoveryCode,
     NotFound,
@@ -27,7 +26,7 @@ from leadgen.auth.errors import (
     ValidationFailed,
 )
 from leadgen.db import repositories as repo
-from leadgen.db.base import utcnow
+from leadgen.db.base import set_actor, utcnow
 from leadgen.db.models import ROLE_ADMIN, ROLE_USER, ROLES, User
 from leadgen.db.models.auth_session import AuthSession
 
@@ -140,6 +139,7 @@ class AuthService:
             self.db.rollback()
             raise UsernameTaken("That username is already taken.") from exc
 
+        set_actor(self.db, user.id)
         repo.events.record(self.db, event_type="setup_completed", user_id=user.id, **self._context_fields(ctx))
         grant = self._issue_session(user, ctx)
         self.db.commit()
@@ -167,17 +167,21 @@ class AuthService:
             raise InvalidCredentials(INVALID_CREDENTIALS_MESSAGE)
 
         now = utcnow()
+        # A locked account gets the same answer, hashing cost and per-username rate limit as an
+        # unknown username, so the response does not reveal that the account exists or is locked.
         if user.locked_until is not None and user.locked_until > now:
-            raise AccountLocked(self._lockout_message(user, now))
+            passwords.dummy_verify()
+            rate_limit.check_login_failure(normalized)
+            raise InvalidCredentials(INVALID_CREDENTIALS_MESSAGE)
 
         if not passwords.verify_password(password, user.password_hash):
-            if self._register_failed_login(user, ctx):
-                raise AccountLocked(self._lockout_message(user, utcnow()))
+            self._register_failed_login(user, ctx)
             raise InvalidCredentials(INVALID_CREDENTIALS_MESSAGE)
 
         if not user.is_active:
             raise AccountDisabled("This account has been disabled.")
 
+        set_actor(self.db, user.id)
         if passwords.needs_rehash(user.password_hash):
             user.password_hash = passwords.hash_password(password)
         user.failed_login_attempts = 0
@@ -240,7 +244,7 @@ class AuthService:
         """
         user = authenticated.user
         if not passwords.verify_password(current_password, user.password_hash):
-            raise InvalidCredentials("The current password is incorrect.")
+            raise ValidationFailed("The current password is incorrect.")
         passwords.validate_password(new_password, username=user.username)
         if passwords.verify_password(new_password, user.password_hash):
             raise ValidationFailed("The new password must be different from the current one.")
@@ -299,6 +303,7 @@ class AuthService:
         if not user.is_active:
             raise AccountDisabled("This account has been disabled.")
 
+        set_actor(self.db, user.id)
         passwords.validate_password(new_password, username=user.username)
         user.password_hash = passwords.hash_password(new_password)
         user.password_changed_at = utcnow()
@@ -315,7 +320,7 @@ class AuthService:
     def regenerate_recovery_code(self, user: User, password: str, ctx: RequestContext) -> str:
         """Issue a new recovery code after confirming the account password."""
         if not passwords.verify_password(password, user.password_hash):
-            raise InvalidCredentials("The password is incorrect.")
+            raise ValidationFailed("The password is incorrect.")
 
         code = self._rotate_recovery_code(user)
         repo.events.record(
@@ -463,8 +468,8 @@ class AuthService:
         )
         return SessionGrant(user=user, token=token, expires_at=expires_at)
 
-    def _register_failed_login(self, user: User, ctx: RequestContext) -> bool:
-        """Count a failed attempt; returns True when this attempt locked the account."""
+    def _register_failed_login(self, user: User, ctx: RequestContext) -> None:
+        """Count a failed attempt, locking the account at the configured limit."""
         now = utcnow()
         if user.locked_until is not None and user.locked_until <= now:
             # The previous lockout expired — start a fresh window.
@@ -497,7 +502,6 @@ class AuthService:
         # Rate limiting is checked after the counters are durable, so a 429 does
         # not lose the failed-attempt bookkeeping.
         rate_limit.check_login_failure(user.username_normalized)
-        return locked_now
 
     def _rotate_recovery_code(self, user: User) -> str:
         code = recovery.generate_recovery_code()
@@ -508,11 +512,6 @@ class AuthService:
     @staticmethod
     def _hash_recovery_code(code: str) -> str:
         return passwords.hash_password(recovery.normalize_recovery_code(code))
-
-    @staticmethod
-    def _lockout_message(user: User, now: datetime) -> str:
-        minutes = max(1, int(((user.locked_until or now) - now).total_seconds() // 60) + 1)
-        return f"Account locked after too many failed attempts. Try again in {minutes} minute(s)."
 
     @staticmethod
     def _context_fields(ctx: RequestContext) -> Dict[str, Optional[str]]:

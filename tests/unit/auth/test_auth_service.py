@@ -9,7 +9,6 @@ from leadgen import config
 from leadgen.auth import passwords, recovery, tokens
 from leadgen.auth.errors import (
     AccountDisabled,
-    AccountLocked,
     InvalidCredentials,
     InvalidRecoveryCode,
     NotFound,
@@ -19,7 +18,7 @@ from leadgen.auth.errors import (
 )
 from leadgen.auth.service import AuthService, RequestContext, normalize_username, validate_username
 from leadgen.db import repositories as repo
-from leadgen.db.base import utcnow
+from leadgen.db.base import set_actor, utcnow
 from leadgen.db.models import ROLE_ADMIN, ROLE_USER, AuthEvent, AuthSession
 from leadgen.db.session import get_session_factory
 
@@ -183,16 +182,36 @@ def test_account_locks_after_the_configured_number_of_failures(service, monkeypa
         with pytest.raises(InvalidCredentials):
             service.login(USERNAME, "definitely-not-it", CTX)
 
-    with pytest.raises(AccountLocked) as locked:
+    # The lock is recorded, but the caller only sees the generic message (no account enumeration).
+    with pytest.raises(InvalidCredentials) as locked:
         service.login(USERNAME, "definitely-not-it", CTX)
 
-    assert "locked" in locked.value.message
+    assert locked.value.message == "Invalid username or password."
     assert _user(service).locked_until is not None
     assert [event.event_type for event in _events(service, "account_locked")] == ["account_locked"]
 
-    # Even the right password is refused while the lock is active.
-    with pytest.raises(AccountLocked):
+    # Even the right password is refused while the lock is active, with the same generic message.
+    with pytest.raises(InvalidCredentials) as still_locked:
         service.login(USERNAME, PASSWORD, CTX)
+    assert still_locked.value.message == "Invalid username or password."
+
+
+def test_a_locked_account_is_rate_limited_like_an_unknown_username(service, monkeypatch):
+    """Otherwise the 429 that unknown names eventually get would reveal which accounts exist."""
+    from leadgen.auth import rate_limit
+
+    _setup(service)
+    _user(service).locked_until = utcnow() + timedelta(minutes=5)
+    service.db.commit()
+    counted = []
+    monkeypatch.setattr(rate_limit, "check_login_failure", counted.append)
+
+    with pytest.raises(InvalidCredentials):
+        service.login(USERNAME, PASSWORD, CTX)
+    with pytest.raises(InvalidCredentials):
+        service.login("nobody", PASSWORD, CTX)
+
+    assert counted == [normalize_username(USERNAME), "nobody"]
 
 
 def test_lockout_expires_and_the_counter_starts_fresh(service):
@@ -333,7 +352,7 @@ def test_change_password_requires_the_current_password(service):
     grant = _setup(service)
     authenticated = service.authenticate(grant.token)
 
-    with pytest.raises(InvalidCredentials):
+    with pytest.raises(ValidationFailed):
         service.change_password(authenticated, "not-the-password", NEW_PASSWORD, CTX)
 
 
@@ -437,7 +456,7 @@ def test_regenerate_recovery_code_requires_the_password(service):
     _setup(service)
     user = _user(service)
 
-    with pytest.raises(InvalidCredentials):
+    with pytest.raises(ValidationFailed):
         service.regenerate_recovery_code(user, "wrong-password", CTX)
 
     issued = service.regenerate_recovery_code(user, PASSWORD, CTX)
@@ -572,3 +591,31 @@ def test_validate_username_trims_and_rejects():
     for bad in ("ab", "a" * 33, "no spaces", "emoji✨", ""):
         with pytest.raises(ValidationFailed):
             validate_username(bad)
+
+
+# ── updated_by: who made the change ───────────────────────────────────────────
+
+def test_login_records_the_user_as_updated_by_only_after_the_password_matched(service):
+    admin = _setup(service).user
+    other = service.create_user(username="bob", ctx=CTX).user
+    set_actor(service.db, None)
+
+    with pytest.raises(InvalidCredentials):
+        service.login("bob", "wrong-password-123", CTX)
+    assert other.updated_by is None
+    assert _events(service, "login_failure")[-1].updated_by is None
+
+    service.login(USERNAME, PASSWORD, CTX)
+    assert admin.updated_by == admin.id
+    assert _sessions(service, admin.id)[-1].updated_by == admin.id
+    assert _events(service, "login_success")[-1].updated_by == admin.id
+
+
+def test_reset_password_records_the_user_as_updated_by(service):
+    result = _setup(service)
+    set_actor(service.db, None)
+
+    service.reset_password(USERNAME, result.recovery_code, NEW_PASSWORD, CTX)
+
+    assert result.user.updated_by == result.user.id
+    assert _events(service, "password_reset")[-1].updated_by == result.user.id

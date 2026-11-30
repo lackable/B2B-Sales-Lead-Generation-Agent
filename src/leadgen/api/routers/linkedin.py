@@ -11,7 +11,7 @@ from leadgen import config
 from leadgen.api.parsers import get_all_decision_makers
 from leadgen.api.runner import make_sse_generator, run_linkedin_bg
 from leadgen.api.schemas import LinkedInRequest
-from leadgen.api.state import linkedin_state
+from leadgen.api.state import linkedin_state, shortlister_state
 
 router = APIRouter(tags=["linkedin"])
 
@@ -22,9 +22,13 @@ XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.s
 async def run_linkedin(req: LinkedInRequest, background_tasks: BackgroundTasks):
     if linkedin_state.status == "running":
         raise HTTPException(409, "LinkedIn Finder is already running")
+    # The LinkedIn step belongs to the shortlister run on screen (finished or still running).
+    run_id = shortlister_state.run_id
+    if run_id is None:
+        raise HTTPException(409, "Run the shortlister first: LinkedIn results are saved under its run.")
     linkedin_state.reset()
     companies_dicts = [c.model_dump() for c in req.companies]
-    background_tasks.add_task(run_linkedin_bg, companies_dicts, req.concurrency)
+    background_tasks.add_task(run_linkedin_bg, companies_dicts, run_id, req.concurrency)
     return {"status": "started", "concurrency": req.concurrency}
 
 

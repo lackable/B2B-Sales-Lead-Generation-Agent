@@ -8,6 +8,9 @@ import pytest
 
 from leadgen import config
 from leadgen.agents.linkedin_finder import cli
+from leadgen.db.models import Company, Contact
+from leadgen.db.repositories.runs import SAVE_FAILED_EXIT_CODE
+from leadgen.db.session import session_scope
 
 
 class CapturingLogger:
@@ -164,6 +167,42 @@ def test_run_installs_windows_selector_policy_only_on_win32(monkeypatch, isolate
 
 
 # ── main(): flag-driven run ────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_main_saves_contacts_under_the_pipeline_run(cli_env, monkeypatch, db_run):
+    monkeypatch.setenv("PIPELINE_RUN_ID", db_run.run_id)
+    cli_env["argv"](
+        "--company_name", "Acme Ltd", "--company_website", "https://www.acme.example", "--location", "India"
+    )
+    cli_env["graph"].result = {
+        "decision_makers": [
+            {"name": "Asha Rao", "position": "CTO", "linkedin_url": "https://linkedin.com/in/asha"},
+            {"name": "No Profile", "position": "CFO", "linkedin_url": ""},
+        ]
+    }
+
+    await cli.main()
+
+    # the run id is only used for the database: this process keeps its own session id
+    assert FakePipelineLogger.instances[0].session_id != db_run.run_id
+    with session_scope() as db:
+        company = db.query(Company).one()
+        # --location is the search country, not where the company is, so it is not saved
+        assert (company.domain, company.location) == ("acme.example", None)
+        contact = db.query(Contact).one()
+        assert (contact.name, contact.updated_by) == ("Asha Rao", db_run.user_id)
+
+
+@pytest.mark.asyncio
+async def test_main_exits_with_the_save_failed_code_when_saving_fails(cli_env, monkeypatch, auth_db):
+    monkeypatch.setenv("PIPELINE_RUN_ID", "unknown-run")
+    cli_env["argv"]("--company_name", "Acme Ltd", "--company_website", "https://acme.example")
+
+    with pytest.raises(SystemExit) as exited:
+        await cli.main()
+
+    assert exited.value.code == SAVE_FAILED_EXIT_CODE
+
 
 @pytest.mark.asyncio
 async def test_main_runs_graph_from_flags(cli_env):

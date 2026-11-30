@@ -9,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 from leadgen import config
 from leadgen.auth.csrf import origin_is_allowed
 from leadgen.auth.service import AuthService, AuthenticatedSession, RequestContext
+from leadgen.db.base import set_actor
 from leadgen.db.models import ROLE_ADMIN, User
 from leadgen.db.session import get_db
 
@@ -36,6 +37,8 @@ def current_session(request: Request, service: AuthService = Depends(get_auth_se
     authenticated = service.authenticate(request.cookies.get(config.SESSION_COOKIE_NAME))
     if authenticated is None:
         raise HTTPException(status_code=401, detail=UNAUTHENTICATED_DETAIL)
+    # Route handlers share this request's session, so their writes record the signed-in user.
+    set_actor(service.db, authenticated.user.id)
     return authenticated
 
 

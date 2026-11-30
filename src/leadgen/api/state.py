@@ -2,8 +2,8 @@
 Process-wide runtime state shared by the routers and the background runners.
 
 All of this lives in memory for the lifetime of the API process: the status of
-each agent's current run, the Hunter email cache and the visualizer broker that
-tails the active run's JSONL telemetry.
+each agent's current run and the visualizer broker that tails the active run's
+JSONL telemetry.
 """
 
 import asyncio
@@ -17,6 +17,7 @@ class AgentState:
 
     def __init__(self):
         self.status: str = "idle"           # idle | running | done | error
+        self.run_id: Optional[str] = None   # the runs row this agent's current run reports to
         self.log_queues: List[asyncio.Queue] = []
         self.log_buffer: List[str] = []     # replay buffer for reconnecting clients
         self.last_excel: Optional[str] = None
@@ -31,6 +32,7 @@ class AgentState:
 
     def reset(self):
         self.status = "idle"
+        self.run_id = None
         self.log_queues.clear()
         self.log_buffer.clear()
         self.last_excel = None
@@ -47,9 +49,6 @@ class AgentState:
 shortlister_state = AgentState()
 linkedin_state = AgentState()
 
-# In-memory email store, keyed by (company_name_lower, dm_name_lower) → email.
-# Populated in real-time whenever Hunter finds an email in the frontend.
-_email_store: Dict[tuple, str] = {}
 
 # Tails the active run's JSONL telemetry and fans it out to /ws/visualizer clients
 visualizer_broker = VisualizerBroker()

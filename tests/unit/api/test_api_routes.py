@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import BackgroundTasks, HTTPException
@@ -33,6 +34,11 @@ from leadgen.api.schemas import (
     StoreEmailRequest,
 )
 from leadgen.auth.csrf import OriginCheckMiddleware
+from leadgen.db import repositories as repo
+from leadgen.db.models import Run
+from leadgen.db.session import session_scope
+
+LINKEDIN_NEEDS_A_RUN = "Run the shortlister first: LinkedIn results are saved under its run."
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
 
@@ -341,7 +347,22 @@ class TestLinkedInRoutes:
         assert background.tasks == []
 
     @pytest.mark.asyncio
-    async def test_run_resets_state_and_schedules_the_background_task(self, api_state_reset):
+    async def test_run_needs_a_shortlister_run_on_screen(self, api_state_reset):
+        background = BackgroundTasks()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await linkedin_router.run_linkedin(LinkedInRequest(companies=[COMPANY_DICT]), background)
+
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail == LINKEDIN_NEEDS_A_RUN
+        assert background.tasks == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shortlister_status", ["running", "done", "error"])
+    async def test_run_resets_state_and_schedules_the_background_task(self, api_state_reset, shortlister_status):
+        # The LinkedIn step may run in parallel with the shortlister run on screen.
+        api_state.shortlister_state.run_id = "session-1"
+        api_state.shortlister_state.status = shortlister_status
         api_state.linkedin_state.status = "done"
         api_state.linkedin_state.error = "old error"
         api_state.linkedin_state.completed_count = 4
@@ -360,7 +381,7 @@ class TestLinkedInRoutes:
         assert len(background.tasks) == 1
         task = background.tasks[0]
         assert task.func is runner_module.run_linkedin_bg
-        assert task.args == ([COMPANY_DICT], 3)
+        assert task.args == ([COMPANY_DICT], "session-1", 3)
         assert task.kwargs == {}
 
     @pytest.mark.asyncio
@@ -496,7 +517,8 @@ class TestShortlisterRoutes:
         assert background.tasks == []
 
     @pytest.mark.asyncio
-    async def test_run_resets_state_and_starts_a_visualizer_run(self, api_state_reset, monkeypatch, isolated_var):
+    async def test_run_resets_state_and_starts_a_visualizer_run(self, api_state_reset, monkeypatch, db_run):
+        user = SimpleNamespace(id=db_run.user_id)
         api_state.shortlister_state.status = "done"
         api_state.shortlister_state.error = "old error"
         started = {}
@@ -508,7 +530,9 @@ class TestShortlisterRoutes:
         monkeypatch.setattr(shortlister_router.visualizer_broker, "begin_run", fake_begin_run)
         background = BackgroundTasks()
 
-        result = await shortlister_router.run_shortlister(ShortlisterRequest(query="indian it companies"), background)
+        result = await shortlister_router.run_shortlister(
+            ShortlisterRequest(query="indian it companies"), background, user
+        )
 
         assert result["status"] == "started"
         run_id = result["run_id"]
@@ -517,6 +541,11 @@ class TestShortlisterRoutes:
         assert started == {"run_id": run_id, "log_path": Path(config.LOG_DIR) / f"run_{run_id}.jsonl"}
         assert api_state.shortlister_state.status == "idle"
         assert api_state.shortlister_state.error is None
+        assert api_state.shortlister_state.run_id == run_id
+        with session_scope() as db:
+            run = db.get(Run, run_id)
+            assert (run.user_id, run.query, run.status) == (user.id, "indian it companies", "running")
+            assert run.updated_by == user.id
 
         assert len(background.tasks) == 1
         task = background.tasks[0]
@@ -525,7 +554,7 @@ class TestShortlisterRoutes:
 
     @pytest.mark.asyncio
     async def test_run_tails_the_directory_the_agents_actually_write_to(
-        self, api_state_reset, monkeypatch, isolated_var
+        self, api_state_reset, monkeypatch, isolated_var, db_run
     ):
         custom = isolated_var / "custom-agent-logs"
         monkeypatch.setattr(config, "LOG_DIR", str(custom))
@@ -536,13 +565,15 @@ class TestShortlisterRoutes:
 
         monkeypatch.setattr(shortlister_router.visualizer_broker, "begin_run", fake_begin_run)
 
-        result = await shortlister_router.run_shortlister(ShortlisterRequest(query="q"), BackgroundTasks())
+        result = await shortlister_router.run_shortlister(
+            ShortlisterRequest(query="q"), BackgroundTasks(), SimpleNamespace(id=db_run.user_id)
+        )
 
         assert started["log_path"] == custom / f"run_{result['run_id']}.jsonl"
 
     @pytest.mark.asyncio
     async def test_a_relative_log_dir_resolves_against_the_repo_root_like_the_agents(
-        self, api_state_reset, monkeypatch, isolated_var
+        self, api_state_reset, monkeypatch, isolated_var, db_run
     ):
         # Agents run with cwd = ROOT_DIR, so a relative LOG_DIR is relative to the repo root.
         monkeypatch.setattr(config, "LOG_DIR", "rel-logs")
@@ -554,7 +585,9 @@ class TestShortlisterRoutes:
 
         monkeypatch.setattr(shortlister_router.visualizer_broker, "begin_run", fake_begin_run)
 
-        result = await shortlister_router.run_shortlister(ShortlisterRequest(query="q"), BackgroundTasks())
+        result = await shortlister_router.run_shortlister(
+            ShortlisterRequest(query="q"), BackgroundTasks(), SimpleNamespace(id=db_run.user_id)
+        )
 
         assert started["log_path"] == isolated_var / "rel-logs" / f"run_{result['run_id']}.jsonl"
 
@@ -626,7 +659,9 @@ class TestHunterRoutes:
     @pytest.mark.asyncio
     async def test_find_email_delegates_to_hunter_with_stripped_input(self, monkeypatch):
         calls = []
-        payload = {"data": {"email": "jane@acme.com", "score": 95}}
+        saved = []
+        payload = {"data": {"email": "jane@acme.com", "score": 95, "verification": {"status": "valid"}}}
+        monkeypatch.setattr(hunter_router, "_save_emails", lambda user_id, found: saved.append((user_id, found)))
 
         def fake_find_email_by_linkedin(**kwargs):
             calls.append(kwargs)
@@ -643,7 +678,8 @@ class TestHunterRoutes:
             company="Acme Corp",
         )
 
-        assert await hunter_router.hunter_find_email(request) == payload
+        assert await hunter_router.hunter_find_email(request, SimpleNamespace(id="user-1")) == payload
+        assert saved == [("user-1", [("https://linkedin.com/in/janedoe", "acme.com", "jane@acme.com", "valid")])]
         assert calls == [
             {
                 "linkedin_input": "https://linkedin.com/in/janedoe",
@@ -741,6 +777,7 @@ class TestHunterRoutes:
             "find_email_by_linkedin",
             lambda **kwargs: finder_calls.append(kwargs["full_name"]) or {"data": {"email": "a@acme.com", "score": 9}},
         )
+        monkeypatch.setattr(hunter_router, "_save_emails", lambda *args: None)
         request = HunterSmartEnrichRequest(
             decision_makers=[
                 {"id": "dm-1", "name": "Jane", "linkedin_url": "https://linkedin.com/in/jane",
@@ -752,7 +789,7 @@ class TestHunterRoutes:
             ]
         )
 
-        result = await hunter_router.hunter_smart_enrich(request)
+        result = await hunter_router.hunter_smart_enrich(request, SimpleNamespace(id="user-1"))
 
         assert finder_calls == ["Jane"]
         assert [entry["id"] for entry in result["enriched"]] == ["dm-1"]
@@ -814,12 +851,12 @@ class TestHunterRoutes:
         assert exc_info.value.status_code == 400
         assert exc_info.value.detail == "email must not be empty"
 
+        # The response is unchanged for the dashboard; find-email / smart-enrich already saved the email.
         stored = await hunter_router.store_email(
             StoreEmailRequest(company_name="  Acme Corp ", dm_name=" Jane Doe ", email=" jane@acme.com ")
         )
 
         assert stored == {"stored": True, "key": "  Acme Corp  /  Jane Doe "}
-        assert api_state._email_store == {("acme corp", "jane doe"): "jane@acme.com"}
 
     @pytest.mark.asyncio
     async def test_smart_enrich_groups_skips_caps_and_reports_metadata(self, monkeypatch, api_state_reset):
@@ -847,6 +884,7 @@ class TestHunterRoutes:
 
         monkeypatch.setattr(hunter_router, "hunter_email_count", fake_email_count)
         monkeypatch.setattr(hunter_router, "find_email_by_linkedin", fake_find_email_by_linkedin)
+        monkeypatch.setattr(hunter_router, "_save_emails", lambda *args: None)
 
         request = HunterSmartEnrichRequest(
             decision_makers=[
@@ -922,7 +960,7 @@ class TestHunterRoutes:
             ]
         )
 
-        result = await hunter_router.hunter_smart_enrich(request)
+        result = await hunter_router.hunter_smart_enrich(request, SimpleNamespace(id="user-1"))
 
         assert [entry["id"] for entry in result["enriched"]] == ["dm-1", "dm-2", "dm-5", "dm-6", "dm-7"]
         assert result["enriched"][0] == {
@@ -993,12 +1031,12 @@ class TestExportRoutes:
         assert exc_info.value.status_code == 404
 
     @pytest.mark.asyncio
-    async def test_consolidated_export_parses_workbooks_off_the_event_loop(
+    async def test_consolidated_export_reads_the_database_off_the_event_loop(
         self, api_state_reset, runtime_dirs, monkeypatch
     ):
         threads = []
         monkeypatch.setattr(
-            exports_router, "get_all_decision_makers", lambda: threads.append(threading.get_ident()) or []
+            exports_router, "_export_data", lambda run_id: threads.append(threading.get_ident()) or ([], [], {})
         )
         monkeypatch.setattr(exports_router, "build_export_xlsx", lambda *args: b"x")
 
@@ -1010,7 +1048,6 @@ class TestExportRoutes:
     async def test_consolidated_export_defaults_the_location_to_india(self, api_state_reset, runtime_dirs, monkeypatch):
         api_state.shortlister_state.extracted_location = ""
         seen = []
-        monkeypatch.setattr(exports_router, "get_all_decision_makers", lambda: [])
         monkeypatch.setattr(
             exports_router, "build_export_xlsx", lambda companies, location, dms, emails: seen.append(location) or b"x"
         )
@@ -1021,12 +1058,23 @@ class TestExportRoutes:
 
     @pytest.mark.asyncio
     async def test_consolidated_export_streams_the_workbook_and_saves_a_copy(
-        self, api_state_reset, runtime_dirs, monkeypatch
+        self, api_state_reset, db_run, monkeypatch
     ):
-        api_state.shortlister_state.companies = [{"company_name": "Acme Corp"}]
+        config.EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        with session_scope() as db:
+            repo.leads.save_shortlister_results(db, "run-1", [{
+                "name": "Acme Corp", "website": "https://acme.com", "industry": "Tech",
+                "revenue_ttm": 5000000000.0, "employee_count": 120, "location": "",
+                "decision_makers": [
+                    {"name": "Jane Doe", "position": "CEO", "linkedin_url": "https://linkedin.com/in/jane"},
+                ],
+            }])
+            repo.leads.record_email(
+                db, linkedin_url="https://linkedin.com/in/jane", domain="acme.com",
+                email="jane@acme.com", verification_status="valid",
+            )
+        api_state.shortlister_state.run_id = "run-1"
         api_state.shortlister_state.extracted_location = "India"
-        api_state._email_store[("acme corp", "jane doe")] = "jane@acme.com"
-        monkeypatch.setattr(exports_router, "get_all_decision_makers", lambda: [{"id": "dm-1"}])
 
         calls = []
 
@@ -1045,9 +1093,16 @@ class TestExportRoutes:
 
         assert calls == [
             (
-                [{"company_name": "Acme Corp"}],
+                [{
+                    "company_name": "Acme Corp", "industry": "Tech", "revenue": "5000000000", "location": "",
+                    "website": "https://acme.com", "summary": "", "employees": "120", "linkedin_url": "",
+                }],
                 "India",
-                [{"id": "dm-1"}],
+                [{
+                    "company_name": "Acme Corp", "company_website": "https://acme.com", "company_linkedin": "",
+                    "location": "", "name": "Jane Doe", "position": "CEO",
+                    "linkedin_url": "https://linkedin.com/in/jane",
+                }],
                 {("acme corp", "jane doe"): "jane@acme.com"},
             )
         ]
@@ -1064,7 +1119,6 @@ class TestExportRoutes:
         def exploding_write_bytes(self, data):
             raise OSError("read-only filesystem")
 
-        monkeypatch.setattr(exports_router, "get_all_decision_makers", lambda: [])
         monkeypatch.setattr(exports_router, "build_export_xlsx", lambda *args, **kwargs: b"payload")
         monkeypatch.setattr(Path, "write_bytes", exploding_write_bytes)
 
@@ -1078,7 +1132,6 @@ class TestExportRoutes:
         def exploding_build(*args, **kwargs):
             raise RuntimeError("openpyxl exploded")
 
-        monkeypatch.setattr(exports_router, "get_all_decision_makers", lambda: [])
         monkeypatch.setattr(exports_router, "build_export_xlsx", exploding_build)
 
         with pytest.raises(HTTPException) as exc_info:
@@ -1086,3 +1139,40 @@ class TestExportRoutes:
 
         assert exc_info.value.status_code == 500
         assert exc_info.value.detail == "Export generation failed: openpyxl exploded"
+
+    @pytest.mark.asyncio
+    async def test_consolidated_export_without_a_run_on_screen_is_empty(self, api_state_reset, runtime_dirs, monkeypatch):
+        calls = []
+        monkeypatch.setattr(exports_router, "build_export_xlsx", lambda *args: calls.append(args) or b"x")
+
+        await exports_router.export_consolidated()
+
+        assert calls == [([], "India", [], {})]
+
+    def test_db_company_rows_match_the_old_excel_round_trip(self, db_run, api_state_reset):
+        """Same company cells as reading the shortlister's own report back (numbers stay text)."""
+        from leadgen.api.parsers import parse_shortlister_excel
+        from leadgen.core.exporters.report import export_excel
+
+        verified = [
+            {"name": "Acme", "industry": "Tech", "revenue_ttm": 123456789.12, "employee_count": 1200,
+             "location": "Mumbai", "business_summary": "Makes things.", "website": "https://www.acme.com",
+             "linkedin_verified": "https://www.linkedin.com/company/acme", "linkedin_confirmed": True},
+            {"name": "Beta", "industry": "Chem", "revenue_ttm": 5000000000.0, "employee_count": None,
+             "location": "", "business_summary": "", "website": "https://beta.in",
+             "linkedin_verified": "NOT FOUND", "linkedin_confirmed": False},
+            {"name": "Gamma", "industry": "Pharma", "revenue_ttm": 0, "employee_count": 0,
+             "location": "Pune", "business_summary": "Medicines.", "website": "https://gamma.co.in/",
+             "linkedin_verified": "https://www.linkedin.com/company/gamma", "linkedin_confirmed": True},
+            {"name": "Delta", "industry": "Banks", "revenue_ttm": 1.2345678901234567e18, "employee_count": 77,
+             "location": "Delhi", "business_summary": "Loans.", "website": "https://delta.com",
+             "linkedin_verified": "https://www.linkedin.com/company/delta", "linkedin_confirmed": True},
+        ]
+        old = parse_shortlister_excel(export_excel(verified, "roundtrip"))
+        with session_scope() as db:
+            repo.leads.save_shortlister_results(db, "run-1", verified)
+
+        new, _, _ = exports_router._export_data("run-1")
+
+        keys = list(new[0])
+        assert [{key: company[key] for key in keys} for company in old] == new

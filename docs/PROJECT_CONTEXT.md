@@ -9,9 +9,10 @@ B2B sales lead generation suite. Two autonomous LangGraph agents (Shortlister: s
 - `AGENTS.md` — tells agents that project memory lives in `docs/`
 - `pyproject.toml`, `alembic.ini`, `Makefile`, `docker-compose.yml`, `deploy/Dockerfile`, `.github/workflows/ci.yml` — packaging, migrations, tasks, containers, CI
 - `src/leadgen/config.py` — the only module that reads env / calls `load_dotenv`
-- `src/leadgen/db/` — persistence only: `base.py` (DeclarativeBase, naming convention, `utcnow`), `engine.py` (engine cache + SQLite PRAGMAs), `session.py` (`get_db`, `session_scope`), `models/{user,auth_session,auth_event}.py`, `repositories/{users,sessions,events}.py`, `migrate.py` (programmatic Alembic), `migrations/` (+ `versions/0001_create_auth_tables.py`)
+- `src/leadgen/db/` — persistence only: `base.py` (DeclarativeBase, naming convention, `utcnow`, `AuditMixin`, `set_actor` + the `before_flush` hook that fills `updated_by`), `engine.py` (engine cache + SQLite PRAGMAs: WAL, busy timeout, FKs), `session.py` (`get_db`, `session_scope`), `models/{user,auth_session,auth_event,run,company,contact,run_result}.py`, `repositories/{users,sessions,events,runs,leads}.py` (`leads`: domain + LinkedIn URL normalisers, upserts, Hunter email save, export query), `migrate.py` (programmatic Alembic), `migrations/` (`versions/0001` auth tables, `0002` audit columns, `0003` runs and leads)
 - `src/leadgen/auth/` — auth domain, no FastAPI routing and no SQL: `passwords.py` (argon2id + policy), `recovery.py` (Crockford base32 codes), `tokens.py`, `service.py` (`AuthService`: setup, login, lockout, sessions, password change/reset, admin ops), `dependencies.py` (`require_user`, `require_admin`, `authenticate_websocket`), `csrf.py` (`OriginCheckMiddleware`), `rate_limit.py`, `schemas.py`, `errors.py`, `cli.py` + `__main__.py`
 - `src/leadgen/core/` — `llm.py` (ChatOpenAI factory + rate-limit rotation), `memory.py` (SQLite checkpointer), `clients/{bright_data,hunter}.py`, `exporters/{contacts,report,builder}.py`, `telemetry/` (adapter, handlers, callbacks, log_store, registry, lifecycle, context, redact (`redact` + `scrub_secrets`), snapshots)
+- `src/leadgen/agents/persistence.py` — `save_run_results`: an agent's DB write under `PIPELINE_RUN_ID`, exit code 3 on failure
 - `src/leadgen/agents/shortlister/` — `graph.py` (6 nodes), `verifier.py` (researcher subgraph only), `state.py`, `prompts.py`, `ticker.py`, `scraping.py`, `cli.py`, `subgraphs/linkedin_finder.py`
 - `src/leadgen/agents/linkedin_finder/` — `graph.py` (4 nodes), `state.py`, `prompts.py`, `schemas.py`, `cli.py`
 - `src/leadgen/api/` — `app.py` (`create_app`: CORS + CSRF + routers + startup migration), `runner.py`, `parsers.py`, `state.py`, `schemas.py`, `visualizer_broker.py`, `routers/{auth,admin,shortlister,linkedin,hunter,exports,ws,health}.py`
@@ -19,7 +20,7 @@ B2B sales lead generation suite. Two autonomous LangGraph agents (Shortlister: s
 - `scripts/` — `find_email.py` (Hunter CLI), `print_brightdata_tools.py` (lists Bright Data MCP tools via the configured URL), `pivot_export.py` (flat decision-maker sheet from a `report_consolidated_*.xlsx`, current grouped layout, no pandas)
 - `tests/conftest.py`, `tests/unit/{core,agents,api,auth,db,scripts}/`, `tests/integration/`; frontend tests live beside the code as `frontend/src/**/*.test.{js,jsx}` (+ `frontend/src/test/{setup,fakes}.js`)
 - `docs/architecture/*.html` — solution-flow diagrams
-- `var/` — GITIGNORED runtime artifacts: `runs/{shortlister,linkedin}/`, `runs/shortlister/reports/`, `exports/`, `logs/` (`LOG_DIR`, where agents write `run_<id>.jsonl` and the visualizer reads), `data/` (agent checkpointer DBs **and `app.db`**, the auth database)
+- `var/` — GITIGNORED runtime artifacts: `runs/{shortlister,linkedin}/`, `runs/shortlister/reports/`, `exports/`, `logs/` (`LOG_DIR`, where agents write `run_<id>.jsonl` and the visualizer reads), `data/` (`app.db` — users, auth, runs and leads — plus the shortlister's LangGraph checkpoint DB `shortlister.db`)
 
 ## Architecture
 Request flow: React dashboard → FastAPI (REST + SSE + the `/ws/visualizer` WebSocket) → each agent is launched as a **subprocess** `python -m leadgen.agents.<agent>` from the repo root (env `PIPELINE_RUN_ID` injected).
@@ -29,7 +30,8 @@ Request flow: React dashboard → FastAPI (REST + SSE + the `/ws/visualizer` Web
 - **India only:** the Shortlister market is forced to `india` and the API location is always `India` (no location extraction). `POST /reset` returns 409 while a run is active; agent CLIs exit 1 on failure or empty input.
 - Shortlister node chain: `query_formulator` (LLM → ScreenerQuery) → `screener_fetch` (TradingView) → `yfinance_enricher` → `cleaner` (drop has no website, top N) → `linkedin_verifier` (per company in parallel: Selenium homepage extraction + LLM researcher subgraph, alongside the LinkedIn Finder graph invoked **in-process** via `subgraphs/linkedin_finder.py`) → `excel_exporter_node` (`core/exporters/report.py::save_all`).
 - LinkedIn Finder chain: `llm_query_generator` (SerpAPI query) → `serp_search` → `research_loop` (Bright Data MCP; limits `MAX_DECISION_MAKERS=5`, `MAX_SCRAPE_CALLS=10`) → `output_node` (contacts xlsx + `agent_state_*.json`).
-- `GET /export/consolidated` builds the 2-sheet workbook (Company Overview / Decision Makers) from stored state via `core/exporters/builder.py`.
+- Runs and leads (ADR-2026-11-30-2): `POST /shortlister/run` creates a `runs` row for the signed-in user; the shortlister CLI saves `companies`, `run_results` and `contacts` right after its graph finishes; each LinkedIn Finder subprocess (started by `POST /linkedin/run` for the run on screen) saves its company and contacts; the API writes the run's status/error at the end. Agent writes are attributed to the run's owner; a failed write exits with code 3 and fails the run. Hunter routes save emails + verification status on contacts.
+- `GET /export/consolidated` builds the 2-sheet workbook (Company Overview / Decision Makers) from the DB for the run on screen (`shortlister_state.run_id`; contacts found in the last 60 days) via `core/exporters/builder.py`.
 
 ## Runtime / Tooling
 - Python 3.12.10 in `.venv` (`requires-python >=3.10`); dependencies in `pyproject.toml`; install with `pip install -e ".[dev]"` (or `make install`, which creates `.venv` first).
@@ -68,7 +70,8 @@ Request flow: React dashboard → FastAPI (REST + SSE + the `/ws/visualizer` Web
 - The restructure was explicitly **behavior-preserving**: known bugs were documented in `LEARNINGS.md` and deliberately not fixed. Do not "fix" them silently — update the pinning test and record it.
 - One `.env` at the repo root only (frontend included).
 - API and agents must share one interpreter: subprocesses are launched with `sys.executable`, so the editable install must be present in that venv.
-- `PIPELINE_RUN_ID` is runtime-injected by the API — never set it in `.env`.
+- `PIPELINE_RUN_ID` is runtime-injected by the API — never set it in `.env`. The LinkedIn Finder uses it only to save results; its own session id (log + state files) stays separate.
+- Back up `var/data/app.db` before upgrading: the API runs Alembic migrations on startup. Alembic's SQLite batch mode rebuilds tables; it is safe because `migrations/env.py` uses its own engine without `PRAGMA foreign_keys=ON` (with FKs on, rebuilding `users` would cascade-delete `auth_sessions`).
 - The dev pair (`localhost:5173` → `localhost:8000`) is same-site, so `SameSite=Lax` cookies work without TLS; `CORS_ALLOWED_ORIGINS` must list the dashboard origin for CSRF-protected writes.
 
 ## Verification Commands

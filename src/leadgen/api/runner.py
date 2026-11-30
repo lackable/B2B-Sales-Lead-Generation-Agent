@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from fastapi import Request
+from sqlalchemy.exc import SQLAlchemyError
 
 from leadgen import config
 from leadgen.api.parsers import parse_shortlister_excel
@@ -27,6 +28,9 @@ from leadgen.api.state import (
     visualizer_broker,
 )
 from leadgen.core.telemetry.redact import scrub_secrets
+from leadgen.db import repositories as repo
+from leadgen.db.repositories.runs import SAVE_FAILED_EXIT_CODE, SAVE_FAILED_MESSAGE
+from leadgen.db.session import session_scope
 
 SHORTLISTER_MODULE = "leadgen.agents.shortlister"
 LINKEDIN_MODULE = "leadgen.agents.linkedin_finder"
@@ -152,6 +156,28 @@ def newest_shortlister_report() -> Optional[Path]:
     return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
+# ── runs table ─────────────────────────────────────────────────────────────────
+
+def _write_run_status(run_id: str, status: str, error: Optional[str]) -> None:
+    with session_scope() as db:
+        repo.runs.set_status(db, run_id, status=status, error=error)
+
+
+async def save_run_status(run_id: str, status: str, error: Optional[str]) -> None:
+    """Mirror the in-memory status onto the run's row (off the event loop; SQLite may wait on a lock).
+
+    The shortlister and its LinkedIn step can run in parallel on one run: a step that finishes
+    ``done`` first leaves the run ``running`` until the other step finishes too.
+    """
+    steps = (shortlister_state, linkedin_state)
+    if status == "done" and any(step.status == "running" and step.run_id == run_id for step in steps):
+        status = "running"
+    try:
+        await asyncio.to_thread(_write_run_status, run_id, status, error)
+    except SQLAlchemyError as exc:
+        print(f"[ERROR] Could not save status '{status}' for run {run_id}: {exc}", flush=True)
+
+
 # ── Shortlister Background Task ────────────────────────────────────────────────
 
 async def run_shortlister_bg(query: str, run_id: str) -> None:
@@ -179,22 +205,26 @@ async def run_shortlister_bg(query: str, run_id: str) -> None:
 
         state.status = "done" if rc == 0 else "error"
         if rc != 0:
-            state.error = f"Process exited with code {rc}"
+            state.error = SAVE_FAILED_MESSAGE if rc == SAVE_FAILED_EXIT_CODE else f"Process exited with code {rc}"
 
     except Exception as exc:
         state.status = "error"
         state.error = str(exc)
         await broadcast(state, f"[ERROR] {exc}")
     finally:
+        await save_run_status(run_id, state.status, state.error)
         await send_sentinel(state)
         await visualizer_broker.mark_process_done(run_id, state.status, state.error)
 
 
 # ── LinkedIn Finder Background Task ───────────────────────────────────────────
 
-async def run_linkedin_bg(companies: list, concurrency: int = 10) -> None:
+async def run_linkedin_bg(companies: list, run_id: str, concurrency: int = 10) -> None:
+    """Run the LinkedIn Finder per company; results are saved under the shortlister's ``run_id``."""
     state = linkedin_state
     state.status = "running"
+    state.run_id = run_id
+    await save_run_status(run_id, "running", None)
     state.error = None
     state.total_count = len(companies)
     state.completed_count = 0
@@ -203,6 +233,7 @@ async def run_linkedin_bg(companies: list, concurrency: int = 10) -> None:
     sem = asyncio.Semaphore(max(1, concurrency))
     lock = asyncio.Lock()
     failed_companies: List[str] = []
+    save_failed: List[str] = []
 
     await broadcast(state, f"🚀 Starting parallel extraction for {len(companies)} companies with concurrency limit = {concurrency}")
 
@@ -237,11 +268,14 @@ async def run_linkedin_bg(companies: list, concurrency: int = 10) -> None:
                     cmd,
                     config.ROOT_DIR,
                     prefix=company_name,
+                    env_overrides={"PIPELINE_RUN_ID": run_id},
                 )
 
                 if rc != 0:
                     async with lock:
                         failed_companies.append(f"'{company_name}' (exit code {rc})")
+                        if rc == SAVE_FAILED_EXIT_CODE:
+                            save_failed.append(company_name)
                     await broadcast(state, f"[{company_name}] ❌ Exited with code {rc}")
                 else:
                     await broadcast(state, f"[{company_name}] ✅ Completed successfully")
@@ -265,9 +299,14 @@ async def run_linkedin_bg(companies: list, concurrency: int = 10) -> None:
         state.error = f"Completed with errors in {len(failed_companies)} company(ies): {', '.join(failed_companies)}"
     else:
         state.status = "done"
+    if save_failed:
+        # Leads that were found but not stored must not look like a successful step.
+        state.status = "error"
+        state.error = f"{SAVE_FAILED_MESSAGE} Companies: {', '.join(save_failed)}. {state.error}"
 
     state.active_companies.clear()
     state.current_company = None
+    await save_run_status(run_id, state.status, state.error)
     await send_sentinel(state)
 
 

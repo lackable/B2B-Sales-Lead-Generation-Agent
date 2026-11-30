@@ -52,6 +52,7 @@ The **B2B Sales Lead Generation Bot Suite** combines two autonomous **LangGraph 
 - Built with **LangGraph StateGraph** architecture for resilient, stateful execution.
 - Integrates any **OpenAI-compatible endpoint** (`OPENAI_BASE_URL` / `OPENAI_MODEL`) for intelligent query expansion and contact evaluation.
 - Leverages **Bright Data MCP** (`sse` transport; the API key is appended as `token=` to `BRIGHT_DATA_MCP_URL`) and **SerpAPI** for stealthy LinkedIn profile discovery and data extraction.
+- Saves the company and its decision makers to `var/data/app.db` under the run that started it.
 - Run from its CLI it keeps graph state in memory (`MemorySaver`), so nothing is checkpointed to disk; `var/data/linkedin.db` is used only when the graph is built with its default checkpointer.
 
 ### 🎯 2. Shortlister Agent (`leadgen.agents.shortlister`)
@@ -77,7 +78,7 @@ The **B2B Sales Lead Generation Bot Suite** combines two autonomous **LangGraph 
 - Filterable lead table with one-click export downloads.
 
 ### 🔐 6. Local Authentication (`leadgen.auth` + `leadgen.db`)
-- Username/password accounts in local **SQLite** (`var/data/app.db`), migrated by Alembic on startup — no external identity provider, no cloud dependency.
+- Username/password accounts in local **SQLite** (`var/data/app.db`), migrated by Alembic on startup — no external identity provider, no cloud dependency. The same database stores runs, companies, contacts (with Hunter emails) and per-run results; back it up before upgrading.
 - **The first account you create becomes the administrator**; afterwards only admins create users, who receive a temporary password they must change at first sign-in.
 - Sessions are opaque tokens in an **HttpOnly, SameSite=Lax cookie**; only their sha256 is stored. Passwords are **argon2id**. Every API, SSE and WebSocket endpoint except `/health` and `/auth/*` requires a session.
 - A **recovery code** (100 bits, shown once) is issued at account creation and rotated whenever it is used, so a forgotten password can always be reset.
@@ -101,9 +102,10 @@ B2B-Sales-Lead-Generation-Agent/
 │   ├── config.py                        # ONE settings module (loads the repo-root .env)
 │   ├── db/                              # persistence only (SQLAlchemy 2.0 + Alembic)
 │   │   ├── base.py, engine.py, session.py, migrate.py
-│   │   ├── models/                      # users, auth_sessions, auth_events
-│   │   ├── repositories/                # users, sessions, events queries
-│   │   └── migrations/versions/         # 0001_create_auth_tables.py
+│   │   ├── models/                      # users, auth_sessions, auth_events, runs,
+│   │   │                                #   companies, contacts, run_results
+│   │   ├── repositories/                # users, sessions, events, runs, leads queries
+│   │   └── migrations/versions/         # 0001 auth, 0002 audit columns, 0003 runs + leads
 │   ├── auth/                            # auth domain (no FastAPI routing, no SQL)
 │   │   ├── service.py                   # AuthService: setup, login, sessions, admin
 │   │   ├── passwords.py, recovery.py, tokens.py, rate_limit.py
@@ -127,7 +129,7 @@ B2B-Sales-Lead-Generation-Agent/
 │   │                                    #   scraping, cli, subgraphs/linkedin_finder
 │   └── api/
 │       ├── app.py                       # create_app: CORS, CSRF, routers, startup migration
-│       ├── state.py                     # AgentState, email store, WS client registry
+│       ├── state.py                     # AgentState (incl. the run on screen), WS client registry
 │       ├── runner.py                    # subprocess runners, log fan-out, SSE
 │       ├── parsers.py                   # Excel/URL/Hunter parsing helpers
 │       ├── schemas.py                   # Pydantic request models
@@ -162,7 +164,7 @@ B2B-Sales-Lead-Generation-Agent/
     ├── runs/linkedin/                   # contacts_*.xlsx, agent_state_*.json
     ├── exports/                         # consolidated API exports
     ├── logs/                            # run_*.jsonl telemetry
-    └── data/                            # app.db (auth), shortlister.db, linkedin.db
+    └── data/                            # app.db (auth, runs, leads), shortlister.db (checkpoints)
 ```
 
 **Code and data are fully separated:** nothing is written into the source tree at runtime.
@@ -353,7 +355,7 @@ automatically (`apiFetch` → `credentials: 'include'`).
 | `GET` | `/shortlister/stream` | SSE stream of the Shortlister run log |
 | `GET` | `/shortlister/status` | Status, parsed companies and latest report path |
 | `GET` | `/shortlister/download` | Download the latest consolidated shortlist workbook |
-| `POST` | `/linkedin/run` | Launch the LinkedIn Finder for a list of companies |
+| `POST` | `/linkedin/run` | Launch the LinkedIn Finder for a list of companies (409 until a shortlister run is on screen) |
 | `GET` | `/linkedin/stream` | SSE stream of the LinkedIn Finder run log |
 | `GET` | `/linkedin/status` | Progress counters and the active companies |
 | `GET` | `/linkedin/files` | List per-company contact workbooks |
@@ -362,8 +364,8 @@ automatically (`apiFetch` → `credentials: 'include'`).
 | `POST` | `/hunter/find-email` | Resolve one LinkedIn handle to an email; Hunter errors come back as `502` with Hunter's message |
 | `GET` | `/hunter/email-count` | Hunter indexed-email count for a domain (free); `count` is `null` when unknown |
 | `POST` | `/hunter/smart-enrich` | Batched, domain-gated email enrichment (max 3 per company); companies whose count is unknown are listed in `unchecked_companies` and cost no credits |
-| `POST` | `/hunter/store-email` | Cache an email for the consolidated export |
-| `GET` | `/export/consolidated` | Build + download the 2-sheet consolidated export |
+| `POST` | `/hunter/store-email` | Kept for the dashboard; saves nothing (find-email / smart-enrich save emails) |
+| `GET` | `/export/consolidated` | Build + download the 2-sheet export of the run on screen, from the database |
 | `GET` | `/export/list` | List previously generated exports |
 | `GET` | `/export/download/{filename}` | Re-download a previous export |
 | `POST` | `/reset` | Reset both agent states; `409` while a run is in progress |

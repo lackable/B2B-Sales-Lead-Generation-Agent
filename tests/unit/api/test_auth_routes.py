@@ -217,8 +217,8 @@ def test_login_locks_the_account_after_repeated_failures(client, monkeypatch):
         client.post("/auth/login", json={"username": ADMIN_USERNAME, "password": "not-the-password"})
     locked = client.post("/auth/login", json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD})
 
-    assert locked.status_code == 403
-    assert "locked" in locked.json()["detail"]
+    assert locked.status_code == 401
+    assert locked.json() == {"detail": "Invalid username or password."}
 
 
 def test_login_rejects_a_disabled_account(client):
@@ -278,8 +278,10 @@ def test_password_change_requires_the_current_password(client):
         "/auth/password/change", json={"current_password": "wrong", "new_password": NEW_PASSWORD}
     )
 
-    assert response.status_code == 401
+    # 400, not 401: a 401 makes the dashboard treat the user as signed out (frontend/src/lib/http.js).
+    assert response.status_code == 400
     assert response.json() == {"detail": "The current password is incorrect."}
+    assert client.get("/auth/me").status_code == 200
 
 
 def test_password_change_revokes_other_sessions_and_keeps_this_one(client):
@@ -357,7 +359,7 @@ def test_recovery_code_regeneration_requires_the_password(client):
     wrong = client.post("/auth/recovery-code/regenerate", json={"password": "wrong"})
     right = client.post("/auth/recovery-code/regenerate", json={"password": ADMIN_PASSWORD})
 
-    assert wrong.status_code == 401
+    assert wrong.status_code == 400
     assert right.status_code == 200
     assert right.json()["recovery_code"].count("-") == 4
 

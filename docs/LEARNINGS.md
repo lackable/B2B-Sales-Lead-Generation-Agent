@@ -1,5 +1,12 @@
 # Learnings
 
+## 2026-11-30 — SQLite upserts and bulk UPDATEs skip ORM hooks; batch migrations can cascade-delete [db]
+
+- Type: quirk
+- Finding: `insert(...).on_conflict_do_update(...)` does not apply `onupdate=` and never reaches the session's `before_flush` hook, so `updated_at`/`updated_by` must be set in `set_` explicitly (`db/repositories/leads.py`). A Core `update()` does apply `onupdate`, but not the flush hook, so `revoke_all_for_user` sets `updated_by` itself. Separately, Alembic batch mode rebuilds a SQLite table to add a FK column; with `PRAGMA foreign_keys=ON` the drop of `users` cascades into `auth_sessions`.
+- Evidence: `tests/unit/db/test_db_leads.py::test_upserts_stamp_updated_at_and_updated_by`, `tests/unit/db/test_db_audit_columns.py::test_bulk_revoke_stamps_updated_by_and_updated_at` and `::test_upgrade_from_0001_keeps_existing_rows_and_backfills_updated_at`.
+- Implication: Keep `migrations/env.py` on its own engine (no FK pragma); any new upsert must stamp the audit columns by hand.
+- Related: `src/leadgen/db/base.py`, `src/leadgen/db/migrations/env.py`
 ## 2026-11-30 — `asyncio.WindowsSelectorEventLoopPolicy` exists only on Windows [testing, ci]
 
 - Type: pitfall

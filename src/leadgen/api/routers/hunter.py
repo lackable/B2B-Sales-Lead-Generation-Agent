@@ -1,9 +1,10 @@
 """Hunter.io endpoints: /hunter/*"""
 
 import asyncio
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.exc import SQLAlchemyError
 
 from leadgen.api.parsers import extract_domain_from_url, hunter_email_count
 from leadgen.api.schemas import (
@@ -12,11 +13,40 @@ from leadgen.api.schemas import (
     HunterSmartEnrichRequest,
     StoreEmailRequest,
 )
-from leadgen.api.state import _email_store
+from leadgen.auth.dependencies import require_user
 from leadgen.core.clients.hunter import find_email_by_linkedin
 from leadgen.core.telemetry.redact import scrub_secrets
+from leadgen.db import repositories as repo
+from leadgen.db.base import set_actor
+from leadgen.db.models import User
+from leadgen.db.session import session_scope
 
 router = APIRouter(tags=["hunter"])
+
+# (LinkedIn URL, company website or domain, email, Hunter verification status)
+FoundEmail = Tuple[str, Optional[str], str, Optional[str]]
+
+
+def _email_and_status(result: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Email and verification status from a Hunter reply, which is not always a JSON object."""
+    data = result.get("data") if isinstance(result, dict) and isinstance(result.get("data"), dict) else {}
+    verification = data.get("verification") if isinstance(data.get("verification"), dict) else {}
+    return data.get("email"), verification.get("status")
+
+
+def _save_emails(user_id: str, found: List[FoundEmail]) -> None:
+    """Store Hunter emails on their contacts. A failure is logged, not raised: the paid lookup already
+    happened, so the email still goes back to the screen."""
+    try:
+        with session_scope() as db:
+            set_actor(db, user_id)
+            for linkedin_url, domain, email, status in found:
+                repo.leads.record_email(
+                    db, linkedin_url=linkedin_url, domain=domain, email=email, verification_status=status
+                )
+    except SQLAlchemyError as exc:
+        print(f"[ERROR] Hunter found {len(found)} email(s) but they could not be saved to the database: {exc}",
+              flush=True)
 
 
 def _hunter_error_detail(reply: Any) -> Optional[str]:
@@ -33,7 +63,7 @@ def _hunter_error_detail(reply: Any) -> Optional[str]:
 
 
 @router.post("/hunter/find-email")
-async def hunter_find_email(req: HunterEmailRequest):
+async def hunter_find_email(req: HunterEmailRequest, user: User = Depends(require_user)):
     """Retrieve email address via Hunter.io API for a specific Decision Maker's LinkedIn profile/handle."""
     if not req.linkedin_url or not req.linkedin_url.strip():
         raise HTTPException(400, "LinkedIn URL or handle is required")
@@ -57,6 +87,10 @@ async def hunter_find_email(req: HunterEmailRequest):
     detail = _hunter_error_detail(res)
     if detail:
         raise HTTPException(502, detail)
+
+    email, status = _email_and_status(res)
+    if email:
+        await asyncio.to_thread(_save_emails, user.id, [(req.linkedin_url.strip(), req.domain, email, status)])
     return res
 
 
@@ -72,7 +106,7 @@ async def hunter_email_count_endpoint(domain: str):
 
 
 @router.post("/hunter/smart-enrich")
-async def hunter_smart_enrich(req: HunterSmartEnrichRequest):
+async def hunter_smart_enrich(req: HunterSmartEnrichRequest, user: User = Depends(require_user)):
     """
     Smart sequential email enrichment:
     1. Groups DMs by company domain.
@@ -99,6 +133,7 @@ async def hunter_smart_enrich(req: HunterSmartEnrichRequest):
     unchecked_companies: List[str] = []  # count unknown (no domain / Hunter error / no key)
     stopped_at_cap: List[str] = []     # hit the 3-email cap
     no_indexed: set = set()            # dm IDs whose company had count=0
+    found_emails: List[FoundEmail] = []
 
     # ── Process each domain group ───────────────────────────────────────────────
     for domain, dms in domain_groups.items():
@@ -141,6 +176,9 @@ async def hunter_smart_enrich(req: HunterSmartEnrichRequest):
 
                 if email:
                     print(f"[SMART-ENRICH]   📧 Found email for {dm.name}: {email}", flush=True)
+                    found_emails.append(
+                        (dm.linkedin_url.strip(), dm.company_website, email, _email_and_status(result)[1])
+                    )
                     enriched.append({
                         "id": dm.id,
                         "email": email,
@@ -157,6 +195,9 @@ async def hunter_smart_enrich(req: HunterSmartEnrichRequest):
         if found >= EMAIL_CAP:
             stopped_at_cap.append(company_label)
 
+    if found_emails:
+        await asyncio.to_thread(_save_emails, user.id, found_emails)
+
     enriched_ids = {e["id"] for e in enriched}
 
     return {
@@ -172,12 +213,9 @@ async def hunter_smart_enrich(req: HunterSmartEnrichRequest):
 @router.post("/hunter/store-email")
 async def store_email(req: StoreEmailRequest):
     """
-    Persist a Hunter-retrieved email to the in-memory store so it is
-    available for the consolidated Excel export without re-fetching.
-    Called by the frontend immediately after every successful email find.
+    Kept for the dashboard, which calls it after every email it finds. It saves nothing:
+    /hunter/find-email and /hunter/smart-enrich already stored the email on the contact.
     """
     if not req.email or not req.email.strip():
         raise HTTPException(400, "email must not be empty")
-    key = (req.company_name.strip().lower(), req.dm_name.strip().lower())
-    _email_store[key] = req.email.strip()
     return {"stored": True, "key": f"{req.company_name} / {req.dm_name}"}

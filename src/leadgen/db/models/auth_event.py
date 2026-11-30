@@ -1,12 +1,11 @@
 """``auth_events`` table — the append-only authentication audit log."""
 
-from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from leadgen.db.base import Base, utcnow
+from leadgen.db.base import AuditMixin, Base
 
 EVENT_TYPES = (
     "setup_completed",
@@ -25,7 +24,7 @@ EVENT_TYPES = (
 _EVENT_TYPE_SQL = "event_type IN (" + ", ".join(f"'{event_type}'" for event_type in EVENT_TYPES) + ")"
 
 
-class AuthEvent(Base):
+class AuthEvent(Base, AuditMixin):
     """One recorded authentication event. Never updated, only inserted."""
 
     __tablename__ = "auth_events"
@@ -41,7 +40,6 @@ class AuthEvent(Base):
     user_agent: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Column is named "metadata"; the attribute cannot be (reserved by DeclarativeBase).
     event_metadata: Mapped[Optional[str]] = mapped_column("metadata", Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
     __table_args__ = (
         CheckConstraint(_EVENT_TYPE_SQL, name="event_type_valid"),
