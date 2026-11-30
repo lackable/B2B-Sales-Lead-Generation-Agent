@@ -24,9 +24,16 @@ def _row(ws, row):
 
 # ── Filename construction ─────────────────────────────────────────────────────
 
-def test_filename_uses_session_when_company_contained(isolated_var):
-    path = export_contacts_excel("Acme Corp", "", "", "", [], "run_acme_corp_2024")
-    assert os.path.basename(path) == "contacts_run_acme_corp_2024.xlsx"
+def test_filename_uses_session_when_it_already_ends_with_the_company(isolated_var):
+    # In-process subgraph runs use "<parent session>-<company>" as their session id.
+    path = export_contacts_excel("Acme", "", "", "", [], "session-20261130-120000-Acme")
+    assert os.path.basename(path) == "contacts_session-20261130-120000-Acme.xlsx"
+
+
+def test_filename_keeps_the_company_when_its_name_merely_appears_inside_the_session(isolated_var):
+    # "ion" is inside "session": the file must still name the company.
+    path = export_contacts_excel("Ion", "", "", "", [], "session-20261130-120000")
+    assert os.path.basename(path) == "contacts_Ion_session-20261130-120000.xlsx"
 
 
 def test_filename_includes_safe_company_when_not_contained(isolated_var):
