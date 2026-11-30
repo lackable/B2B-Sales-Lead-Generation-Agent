@@ -83,9 +83,9 @@ def build_export_xlsx(
     """
     Build and return the consolidated export workbook as raw bytes.
 
-    :param companies:    List of company dicts (from shortlister_state.companies)
+    :param companies:    List of company dicts (built from the database by the exports router)
     :param location:     Extracted query location string  (e.g. "India")
-    :param dms:          List of DM dicts (from _get_all_decision_makers())
+    :param dms:          List of DM dicts (built from the database by the exports router)
     :param email_store:  {(company_name_lower, dm_name_lower): email_str}
     :returns:            .xlsx bytes ready to be served or written to disk
     """

@@ -4,36 +4,82 @@ import asyncio
 import io
 from datetime import datetime
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 
 from leadgen import config
-from leadgen.api.parsers import get_all_decision_makers
-from leadgen.api.state import _email_store, linkedin_state, shortlister_state
+from leadgen.api.state import linkedin_state, shortlister_state
 from leadgen.core.exporters.builder import build_export_xlsx
+from leadgen.db import repositories as repo
+from leadgen.db.session import session_scope
 
 router = APIRouter(tags=["exports"])
 
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
+def _cell_text(value: Any) -> str:
+    """A number as the shortlister report showed it after an Excel round trip (0 and empty -> "")."""
+    if not value:
+        return ""
+    text = format(value, ".16g") if isinstance(value, float) else str(value)
+    return str(float(text)) if any(ch in text for ch in ".eE") else str(int(text))
+
+
+def _export_data(run_id: Optional[str]) -> Tuple[List[Dict], List[Dict], Dict[Tuple[str, str], str]]:
+    """The builder's inputs for one run, read from the database."""
+    if run_id is None:
+        return [], [], {}
+    with session_scope() as db:
+        company_rows, contact_rows = repo.leads.export_rows(db, run_id)
+        companies = [
+            {
+                "company_name": company.name,
+                "industry": company.industry or "",
+                "revenue": _cell_text(result.revenue),
+                "location": company.location or "",
+                "website": company.website or "",
+                "summary": company.summary or "",
+                "employees": _cell_text(result.employees),
+                "linkedin_url": company.linkedin_url or "",
+            }
+            for company, result in company_rows
+        ]
+        dms = [
+            {
+                "company_name": company.name,
+                "company_website": company.website or "",
+                "company_linkedin": company.linkedin_url or "",
+                "location": company.location or "",
+                "name": contact.name,
+                "position": contact.position or "",
+                "linkedin_url": contact.linkedin_url,
+            }
+            for company, contact in contact_rows
+        ]
+        emails = {
+            (company.name.strip().lower(), contact.name.strip().lower()): contact.email
+            for company, contact in contact_rows
+            if contact.email
+        }
+    return companies, dms, emails
+
+
 @router.get("/export/consolidated")
 async def export_consolidated():
     """
-    Generate and download the 2-sheet consolidated Excel report:
+    Generate and download the 2-sheet consolidated Excel report for the run on screen:
       Sheet 1 — Company Overview
       Sheet 2 — Decision Makers (PivotTable or grouped table)
-    Also saves a copy to the exports directory.
+    Built from the database; also saves a copy to the exports directory.
     """
-    companies = shortlister_state.companies or []
     location = shortlister_state.extracted_location or "India"
-    dms = get_all_decision_makers()
 
     try:
-        xlsx_bytes = await asyncio.to_thread(
-            build_export_xlsx, companies, location, dms, dict(_email_store)
-        )
+        companies, dms, emails = await asyncio.to_thread(_export_data, shortlister_state.run_id)
+        xlsx_bytes = await asyncio.to_thread(build_export_xlsx, companies, location, dms, emails)
     except Exception as exc:
         raise HTTPException(500, f"Export generation failed: {exc}")
 

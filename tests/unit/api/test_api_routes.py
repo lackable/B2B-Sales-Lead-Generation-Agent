@@ -801,12 +801,27 @@ class TestExportRoutes:
 
     @pytest.mark.asyncio
     async def test_consolidated_export_streams_the_workbook_and_saves_a_copy(
-        self, api_state_reset, runtime_dirs, monkeypatch
+        self, api_state_reset, auth_db, monkeypatch
     ):
-        api_state.shortlister_state.companies = [{"company_name": "Acme Corp"}]
+        config.EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        with session_scope() as db:
+            user = repo.users.create(
+                db, username="alice", username_normalized="alice", password_hash="h", recovery_code_hash="r"
+            )
+            repo.runs.create(db, run_id="session-1", user_id=user.id, query="q")
+            repo.leads.save_shortlister_results(db, "session-1", [{
+                "name": "Acme Corp", "website": "https://acme.com", "industry": "Tech",
+                "revenue_ttm": 5000000000.0, "employee_count": 120, "location": "",
+                "decision_makers": [
+                    {"name": "Jane Doe", "position": "CEO", "linkedin_url": "https://linkedin.com/in/jane"},
+                ],
+            }])
+            repo.leads.record_email(
+                db, linkedin_url="https://linkedin.com/in/jane", domain="acme.com",
+                email="jane@acme.com", verification_status="valid",
+            )
+        api_state.shortlister_state.run_id = "session-1"
         api_state.shortlister_state.extracted_location = "India"
-        api_state._email_store[("acme corp", "jane doe")] = "jane@acme.com"
-        monkeypatch.setattr(exports_router, "get_all_decision_makers", lambda: [{"id": "dm-1"}])
 
         calls = []
 
@@ -825,9 +840,16 @@ class TestExportRoutes:
 
         assert calls == [
             (
-                [{"company_name": "Acme Corp"}],
+                [{
+                    "company_name": "Acme Corp", "industry": "Tech", "revenue": "5000000000", "location": "",
+                    "website": "https://acme.com", "summary": "", "employees": "120", "linkedin_url": "",
+                }],
                 "India",
-                [{"id": "dm-1"}],
+                [{
+                    "company_name": "Acme Corp", "company_website": "https://acme.com", "company_linkedin": "",
+                    "location": "", "name": "Jane Doe", "position": "CEO",
+                    "linkedin_url": "https://linkedin.com/in/jane",
+                }],
                 {("acme corp", "jane doe"): "jane@acme.com"},
             )
         ]
@@ -844,7 +866,6 @@ class TestExportRoutes:
         def exploding_write_bytes(self, data):
             raise OSError("read-only filesystem")
 
-        monkeypatch.setattr(exports_router, "get_all_decision_makers", lambda: [])
         monkeypatch.setattr(exports_router, "build_export_xlsx", lambda *args, **kwargs: b"payload")
         monkeypatch.setattr(Path, "write_bytes", exploding_write_bytes)
 
@@ -858,7 +879,6 @@ class TestExportRoutes:
         def exploding_build(*args, **kwargs):
             raise RuntimeError("openpyxl exploded")
 
-        monkeypatch.setattr(exports_router, "get_all_decision_makers", lambda: [])
         monkeypatch.setattr(exports_router, "build_export_xlsx", exploding_build)
 
         with pytest.raises(HTTPException) as exc_info:
@@ -866,3 +886,44 @@ class TestExportRoutes:
 
         assert exc_info.value.status_code == 500
         assert exc_info.value.detail == "Export generation failed: openpyxl exploded"
+
+    @pytest.mark.asyncio
+    async def test_consolidated_export_without_a_run_on_screen_is_empty(self, api_state_reset, runtime_dirs, monkeypatch):
+        calls = []
+        monkeypatch.setattr(exports_router, "build_export_xlsx", lambda *args: calls.append(args) or b"x")
+
+        await exports_router.export_consolidated()
+
+        assert calls == [([], "India", [], {})]
+
+    def test_db_company_rows_match_the_old_excel_round_trip(self, auth_db, api_state_reset):
+        """Same company cells as reading the shortlister's own report back (numbers stay text)."""
+        from leadgen.api.parsers import parse_shortlister_excel
+        from leadgen.core.exporters.report import export_excel
+
+        verified = [
+            {"name": "Acme", "industry": "Tech", "revenue_ttm": 123456789.12, "employee_count": 1200,
+             "location": "Mumbai", "business_summary": "Makes things.", "website": "https://www.acme.com",
+             "linkedin_verified": "https://www.linkedin.com/company/acme", "linkedin_confirmed": True},
+            {"name": "Beta", "industry": "Chem", "revenue_ttm": 5000000000.0, "employee_count": None,
+             "location": "", "business_summary": "", "website": "https://beta.in",
+             "linkedin_verified": "NOT FOUND", "linkedin_confirmed": False},
+            {"name": "Gamma", "industry": "Pharma", "revenue_ttm": 0, "employee_count": 0,
+             "location": "Pune", "business_summary": "Medicines.", "website": "https://gamma.co.in/",
+             "linkedin_verified": "https://www.linkedin.com/company/gamma", "linkedin_confirmed": True},
+            {"name": "Delta", "industry": "Banks", "revenue_ttm": 1.2345678901234567e18, "employee_count": 77,
+             "location": "Delhi", "business_summary": "Loans.", "website": "https://delta.com",
+             "linkedin_verified": "https://www.linkedin.com/company/delta", "linkedin_confirmed": True},
+        ]
+        old = parse_shortlister_excel(export_excel(verified, "roundtrip"))
+        with session_scope() as db:
+            user = repo.users.create(
+                db, username="alice", username_normalized="alice", password_hash="h", recovery_code_hash="r"
+            )
+            repo.runs.create(db, run_id="session-1", user_id=user.id, query="q")
+            repo.leads.save_shortlister_results(db, "session-1", verified)
+
+        new, _, _ = exports_router._export_data("session-1")
+
+        keys = list(new[0])
+        assert [{key: company[key] for key in keys} for company in old] == new
