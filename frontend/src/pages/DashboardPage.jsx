@@ -37,6 +37,12 @@ export default function DashboardPage() {
   const [linkedinStreaming, setLinkedinStreaming] = useState(false);
   const [currentCompany, setCurrentCompany] = useState(null);
   const [linkedinProgress, setLinkedinProgress] = useState({ completed: 0, total: 0 });
+  const [resetError, setResetError] = useState(null);
+
+  // A "reset blocked" notice is stale once nothing is running any more.
+  useEffect(() => {
+    if (shortlisterStatus !== 'running' && linkedinStatus !== 'running') setResetError(null);
+  }, [shortlisterStatus, linkedinStatus]);
 
   // ── Poll shortlister status while running ────────────────────────
   useEffect(() => {
@@ -155,10 +161,17 @@ export default function DashboardPage() {
 
   const handleReset = useCallback(async () => {
     try {
-      await apiFetch('/reset', { method: 'POST' });
+      const res = await apiFetch('/reset', { method: 'POST' });
+      if (res.status === 409) {
+        // The backend refuses to reset during a run: keep everything on screen.
+        const err = await res.json().catch(() => ({}));
+        setResetError(err.detail ?? 'A run is in progress. Wait for it to finish before resetting.');
+        return;
+      }
     } catch {
       // ignore
     }
+    setResetError(null);
     setShortlisterStatus('idle');
     setShortlisterError(null);
     setShortlisterStreaming(false);
@@ -197,6 +210,17 @@ export default function DashboardPage() {
           {telemetryState.run?.status === 'running' && <span className="view-tab-live" />}
         </button>
       </nav>
+
+      {resetError && (
+        <div
+          className="alert alert--error"
+          role="alert"
+          style={{ width: 'min(1180px, calc(100% - 32px))', margin: '12px auto 0' }}
+        >
+          <span className="alert-label">Reset blocked</span>
+          <span>{resetError}</span>
+        </div>
+      )}
 
       {activeView === 'pipeline' ? (
       <main className="main">

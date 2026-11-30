@@ -238,17 +238,25 @@ function CompanyRow({ index, company, checked, disabled, status, reports, onTogg
   );
 }
 
+/**
+ * Rebuilds the backend's report naming (core/exporters/contacts.py and the
+ * in-process subgraph in agents/shortlister/graph.py) so a company only ever
+ * matches its own workbook:
+ *   contacts_<safe>_<session>.xlsx   CLI run and legacy default_session
+ *   contacts_<session>-<short>.xlsx  in-process subgraph (<short> = alphanumerics, max 15)
+ */
 function findMatchingReport(company, reports) {
   if (!reports || reports.length === 0) return null;
-  const nameClean = (company.company_name || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-  const tickerClean = (company.ticker || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  const name = company.company_name || '';
+  const safe = (name.match(/[\p{L}\p{N} _-]/gu) || []).join('').trim().replace(/ /g, '_') || 'Company';
+  const short = name.replace(/[^a-zA-Z0-9]/g, '').slice(0, 15) || 'company';
+  const prefix = `contacts_${safe}_`.toLowerCase();
+  const suffix = `-${short}.xlsx`.toLowerCase();
 
-  for (const r of reports) {
-    const fileClean = r.filename.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-    if (nameClean && nameClean.length > 2 && fileClean.includes(nameClean)) return r;
-    if (tickerClean && tickerClean.length > 2 && fileClean.includes(tickerClean)) return r;
-  }
-  return null;
+  return reports.find((r) => {
+    const file = r.filename.toLowerCase();
+    return file.startsWith(prefix) || file.endsWith(suffix);
+  }) ?? null;
 }
 
 function truncate(str, max) {
