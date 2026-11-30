@@ -1,12 +1,12 @@
-"""Verification Subgraph for Step 6 (Supervisor + Researcher Architecture)."""
+"""Researcher subgraph that finds a company's official LinkedIn page from web-search snippets."""
 
 import asyncio
 import re
 import time
+import uuid
 from typing import Literal
 
 from langchain_core.messages import (
-    AIMessage,
     HumanMessage,
     SystemMessage,
     ToolMessage,
@@ -23,11 +23,8 @@ from leadgen.agents.shortlister.prompts import (
     verifier_researcher_prompt,
 )
 from leadgen.agents.shortlister.state import (
-    ConductResearch,
-    ResearchComplete,
     ResearcherOutputState,
     ResearcherState,
-    SupervisorState,
 )
 from leadgen.core.clients.bright_data import get_search_only_tools
 from leadgen.core.llm import (
@@ -36,6 +33,7 @@ from leadgen.core.llm import (
     think_tool,
     truncate_tool_output,
 )
+from leadgen.core.telemetry.redact import scrub_secrets
 
 
 def _emit(event_type: str, data: dict, component: str = "agents.shortlister.verifier", level: str = "info") -> None:
@@ -54,18 +52,24 @@ def _extract_company_name_from_research_state(state: dict) -> str:
         return match.group(1).strip()
     return ""
 
+def _extract_research_topic_field(state: dict, label: str) -> str:
+    match = re.search(rf"{label}:[ \t]*(.+)", state.get("research_topic", ""))
+    return match.group(1).strip() if match else ""
+
 async def execute_tool_safely(tool, args, config, company_name: str = "", max_retries: int = 3):
     tool_name = getattr(tool, "name", str(tool))
     tag = f"[Company: {company_name}] " if company_name else ""
-    _emit("tool_start", {"tool_name": tool_name, "company": company_name, "attempt": 1})
+    # The frontend pairs tool_start with tool_end/tool_error by callback_run_id (hand-emitted events must carry one).
+    run_id = str(uuid.uuid4())
+    _emit("tool_start", {"callback_run_id": run_id, "tool_name": tool_name, "company": company_name, "attempt": 1})
     t0 = time.time()
     for attempt in range(1, max_retries + 1):
         try:
             result = await tool.ainvoke(args, config)
-            _emit("tool_end", {"tool_name": tool_name, "company": company_name, "latency_ms": int((time.time() - t0) * 1000)})
+            _emit("tool_end", {"callback_run_id": run_id, "tool_name": tool_name, "company": company_name, "latency_ms": int((time.time() - t0) * 1000)})
             return result
         except Exception as e:
-            err_str = str(e)
+            err_str = scrub_secrets(str(e))
             err_lower = err_str.lower()
             is_connection_error = any(kw in err_lower for kw in [
                 "remoteprotocolerror", "server disconnected", "connection", "closed", 
@@ -83,15 +87,16 @@ async def execute_tool_safely(tool, args, config, company_name: str = "", max_re
                     if matching:
                         tool = matching[0]
                         result = await tool.ainvoke(args, config)
-                        _emit("tool_end", {"tool_name": tool_name, "company": company_name, "latency_ms": int((time.time() - t0) * 1000), "reconnected": True})
+                        _emit("tool_end", {"callback_run_id": run_id, "tool_name": tool_name, "company": company_name, "latency_ms": int((time.time() - t0) * 1000), "reconnected": True})
                         return result
                 except Exception as re_err:
-                    _emit("mcp_error", {"server": "bright_data", "error": str(re_err), "attempt": attempt, "company": company_name}, level="warning")
+                    _emit("mcp_error", {"server": "bright_data", "error": scrub_secrets(str(re_err)), "attempt": attempt, "company": company_name}, level="warning")
             else:
-                if attempt == max_retries or not is_connection_error:
-                    _emit("tool_error", {"tool_name": tool_name, "error": err_str, "company": company_name, "attempt": attempt}, level="error")
-                    return f"Error executing tool: {err_str}"
-                await asyncio.sleep(0.1 * attempt)
+                _emit("tool_error", {"callback_run_id": run_id, "tool_name": tool_name, "error": err_str, "company": company_name, "attempt": attempt}, level="error")
+                return f"Error executing tool: {err_str}"
+    err_str = f"'{tool_name}' was not run (max_retries={max_retries})"
+    _emit("tool_error", {"callback_run_id": run_id, "tool_name": tool_name, "error": err_str, "company": company_name, "attempt": 0}, level="error")
+    return f"Error executing tool: {err_str}"
 
 # ----------------
 # Researcher Node & Subgraph
@@ -106,7 +111,10 @@ async def verifier_researcher(state: ResearcherState, config: RunnableConfig) ->
     all_tools = search_tools + [think_tool]
     
     researcher_prompt = verifier_researcher_prompt.format(
-        mcp_prompt=configurable.verifier_model or ""
+        company_name=_extract_company_name_from_research_state(state),
+        website=_extract_research_topic_field(state, "Official Website"),
+        description=_extract_research_topic_field(state, "Company Description"),
+        mcp_prompt="\n".join(f"- {t.name}: {getattr(t, 'description', '')}" for t in all_tools),
     )
     
     def research_model_fn(dep):
@@ -225,200 +233,3 @@ researcher_builder.add_node("compress_verifier_research", compress_verifier_rese
 researcher_builder.add_edge(START, "verifier_researcher")
 researcher_builder.add_edge("compress_verifier_research", END)
 researcher_subgraph = researcher_builder.compile()
-
-# ----------------
-# Supervisor Node & Subgraph
-# ----------------
-
-async def verifier_supervisor(state: SupervisorState, config: RunnableConfig) -> Command[Literal["verifier_supervisor_tools"]]:
-    iteration = state.get('research_iterations', 0) + 1
-    _emit("node_enter", {
-        "node_name": "verifier_supervisor",
-        "step_num": 5,
-        "description": f"Verification Supervisor iteration {iteration}",
-        "iteration": iteration,
-    })
-    print(f"[FLOW] 🟢 Verification Supervisor (Iteration {iteration})")
-    try:
-        configurable = Configuration.from_runnable_config(config)
-        lead_verifier_tools = [ConductResearch, ResearchComplete, think_tool]
-        
-        def model_fn(dep):
-            return get_chat_model(dep).bind_tools(lead_verifier_tools).with_retry(
-                stop_after_attempt=configurable.max_structured_output_retries
-            )
-        
-        supervisor_messages = state.get("supervisor_messages", [])
-        response = await invoke_model_with_rate_limit_retry(model_fn, supervisor_messages)
-        
-        _emit("node_exit", {"node_name": "verifier_supervisor", "step_num": 5, "iteration": iteration})
-        return Command(
-            goto="verifier_supervisor_tools",
-            update={
-                "supervisor_messages": [response],
-                "research_iterations": state.get("research_iterations", 0) + 1
-            }
-        )
-    except Exception as e:
-        import traceback
-        tb = traceback.format_exc()
-        _emit("pipeline_error", {"error": str(e), "traceback": tb, "node": "verifier_supervisor"}, level="error")
-        print(f"[ERROR] ❌ Exception in verifier_supervisor:\n{tb}")
-        raise e
-
-async def verifier_supervisor_tools(state: SupervisorState, config: RunnableConfig) -> Command[Literal["verifier_supervisor", "__end__"]]:
-    configurable = Configuration.from_runnable_config(config)
-    supervisor_messages = state.get("supervisor_messages", [])
-    research_iterations = state.get("research_iterations", 0)
-    most_recent_message = supervisor_messages[-1] if supervisor_messages else None
-    
-    if not most_recent_message:
-        return Command(goto="verifier_supervisor")
-
-    tool_calls = getattr(most_recent_message, "tool_calls", None) or []
-    no_tool_calls = not tool_calls
-    has_conducted_research = any(
-        isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None) and any(tc.get("name") == "ConductResearch" for tc in (msg.tool_calls or []))
-        for msg in supervisor_messages
-    )
-    
-    if no_tool_calls and not has_conducted_research:
-        return Command(
-            goto="verifier_supervisor",
-            update={
-                "supervisor_messages": [
-                    HumanMessage(content="System Warning: Call 'ConductResearch' to delegate verification tasks to researchers.")
-                ]
-            }
-        )
-
-    conduct_research_calls = [
-        tool_call for tool_call in tool_calls 
-        if tool_call.get("name") == "ConductResearch"
-    ]
-    allowed_calls = conduct_research_calls[:configurable.max_concurrent_research_units]
-
-    tool_results = []
-    if allowed_calls:
-        research_tasks = []
-        for tool_call in allowed_calls:
-            c_args = tool_call.get("args", {})
-            comp_name = c_args.get("company_name", "") or c_args.get("research_topic", "")
-            comp_web = c_args.get("website", "")
-            comp_desc = c_args.get("description", "") or c_args.get("business_summary", "") or "N/A"
-            topic = c_args.get("research_topic", "")
-            
-            prompt_content = (
-                f"Search Official LinkedIn for Candidate Company (1 Company Per Run):\n"
-                f"- Company Name: {comp_name}\n"
-                f"- Official Website: {comp_web}\n"
-                f"- Company Description: {comp_desc}\n"
-                f"- Task Details: {topic}\n\n"
-                f"Instructions: PRIORITIZE BATCH SEARCH QUERIES! Perform web search using structured queries combining Company Name, Website, and site filter (e.g. '\"{comp_name}\" \"{comp_web}\" site:linkedin.com/company'). "
-                f"Extract the exact official LinkedIn company URL from search results. Output:\n"
-                f"Company Name: {comp_name}\n"
-                f"Official Website: {comp_web}\n"
-                f"Company Description: {comp_desc}\n"
-                f"Verified LinkedIn URL: <exact URL from search or NOT FOUND>\n"
-                f"LinkedIn Confirmed: Yes/No"
-            )
-            
-            research_tasks.append(
-                researcher_subgraph.ainvoke({
-                    "researcher_messages": [
-                        HumanMessage(content=prompt_content)
-                    ],
-                    "research_topic": prompt_content
-                }, config)
-            )
-        tool_results = await asyncio.gather(*research_tasks)
-
-    research_res_by_id = {
-        tc["id"]: res for tc, res in zip(allowed_calls, tool_results)
-    }
-
-    all_tool_messages = []
-    for tool_call in tool_calls:
-        t_name = tool_call.get("name")
-        c_id = tool_call.get("id")
-        args = tool_call.get("args", {})
-        
-        if t_name == "ConductResearch":
-            if c_id in research_res_by_id:
-                obs = research_res_by_id[c_id]
-                content_str = truncate_tool_output(obs.get("compressed_research", "") if isinstance(obs, dict) else str(obs))
-            else:
-                content_str = "[Notice: Concurrency limit reached for this round. Task deferred.]"
-            all_tool_messages.append(ToolMessage(
-                content=content_str,
-                name="ConductResearch",
-                tool_call_id=c_id
-            ))
-        elif t_name == "think_tool":
-            reflection = args.get("reflection", "") if isinstance(args, dict) else str(args)
-            all_tool_messages.append(ToolMessage(
-                content=f"Reflection recorded: {reflection}",
-                name="think_tool",
-                tool_call_id=c_id
-            ))
-        elif t_name == "ResearchComplete":
-            all_tool_messages.append(ToolMessage(
-                content="Research marked complete.",
-                name="ResearchComplete",
-                tool_call_id=c_id
-            ))
-        else:
-            all_tool_messages.append(ToolMessage(
-                content=f"Executed tool {t_name}",
-                name=t_name or "unknown",
-                tool_call_id=c_id
-            ))
-
-    raw_notes_list = []
-    for observation in tool_results:
-        if isinstance(observation, dict):
-            notes_sub = observation.get("raw_notes") or []
-            if isinstance(notes_sub, list):
-                raw_notes_list.extend([str(n) for n in notes_sub if n is not None])
-
-    exceeded_allowed_iterations = research_iterations > configurable.max_verifier_iterations
-    research_complete_tool_call = any(
-        tool_call.get("name") == "ResearchComplete" 
-        for tool_call in tool_calls
-    )
-
-    if exceeded_allowed_iterations or research_complete_tool_call or (no_tool_calls and has_conducted_research):
-        combined_msgs = list(supervisor_messages) + all_tool_messages
-        notes_collected = [
-            msg.content for msg in combined_msgs
-            if getattr(msg, "type", "") == "tool" and getattr(msg, "name", "") == "ConductResearch"
-        ]
-        
-        update_payload = {
-            "supervisor_messages": all_tool_messages,
-            "notes": notes_collected,
-            "research_brief": state.get("research_brief", "")
-        }
-        if raw_notes_list:
-            update_payload["raw_notes"] = ["\n".join(raw_notes_list)]
-            
-        return Command(
-            goto=END,
-            update=update_payload
-        )
-
-    update_payload = {"supervisor_messages": all_tool_messages}
-    if raw_notes_list:
-        update_payload["raw_notes"] = ["\n".join(raw_notes_list)]
-
-    return Command(
-        goto="verifier_supervisor",
-        update=update_payload
-    )
-
-# Supervisor Subgraph Construction
-verifier_supervisor_builder = StateGraph(SupervisorState, context_schema=Configuration)
-verifier_supervisor_builder.add_node("verifier_supervisor", verifier_supervisor)
-verifier_supervisor_builder.add_node("verifier_supervisor_tools", verifier_supervisor_tools)
-verifier_supervisor_builder.add_edge(START, "verifier_supervisor")
-verifier_supervisor_subgraph = verifier_supervisor_builder.compile()

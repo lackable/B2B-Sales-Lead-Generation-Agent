@@ -38,7 +38,8 @@ async def run_shortlister(
     run_id = f"session-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     await run_in_threadpool(_create_run, run_id, user.id, req.query)
     shortlister_state.run_id = run_id
-    log_path = config.LOGS_DIR / f"run_{run_id}.jsonl"
+    # Agents run with cwd = ROOT_DIR, so resolve a relative LOG_DIR the same way.
+    log_path = config.ROOT_DIR / config.LOG_DIR / f"run_{run_id}.jsonl"
     await visualizer_broker.begin_run(run_id, log_path)
     background_tasks.add_task(run_shortlister_bg, req.query, run_id)
     return {"status": "started", "run_id": run_id}

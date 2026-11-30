@@ -183,9 +183,9 @@ def test_export_consolidated_streams_bytes_and_writes_copy(authed_client, monkey
 # ── reset ──────────────────────────────────────────────────────────────────────
 
 def test_reset_clears_agent_state(authed_client):
-    shortlister_state.status = "running"
+    shortlister_state.status = "done"
     shortlister_state.companies = [{"company_name": "Acme Ltd"}]
-    linkedin_state.status = "running"
+    linkedin_state.status = "error"
     linkedin_state.completed_count = 5
 
     client = authed_client
@@ -197,6 +197,18 @@ def test_reset_clears_agent_state(authed_client):
     assert shortlister_state.companies == []
     assert linkedin_state.status == "idle"
     assert linkedin_state.completed_count == 0
+
+
+def test_reset_is_refused_with_409_while_a_run_is_active(authed_client):
+    shortlister_state.status = "running"
+    shortlister_state.companies = [{"company_name": "Acme Ltd"}]
+
+    resp = authed_client.post("/reset")
+
+    assert resp.status_code == 409
+    assert resp.json() == {"detail": "A run is in progress. Wait for it to finish before resetting."}
+    assert shortlister_state.status == "running"
+    assert shortlister_state.companies == [{"company_name": "Acme Ltd"}]
 
 
 # ── shortlister download ───────────────────────────────────────────────────────
@@ -444,12 +456,13 @@ def test_hunter_smart_enrich_caps_skips_and_filters(authed_client, monkeypatch):
     assert resp.status_code == 200
     body = resp.json()
     assert set(body.keys()) == {
-        "enriched", "no_indexed_dm_ids", "skipped_companies",
+        "enriched", "no_indexed_dm_ids", "skipped_companies", "unchecked_companies",
         "stopped_at_cap_companies", "total_emails_found",
     }
     assert [e["id"] for e in body["enriched"]] == ["a1", "a2", "a3"]
     assert all(e["email"] == "found@acme.com" for e in body["enriched"])
     assert sorted(body["no_indexed_dm_ids"]) == ["b1", "b2"]
     assert body["skipped_companies"] == ["Beta"]
+    assert body["unchecked_companies"] == []
     assert body["stopped_at_cap_companies"] == ["Acme"]
     assert body["total_emails_found"] == 3

@@ -32,7 +32,8 @@ def _bootstrap_logger(session_id: str):
     return logger
 
 
-async def main():
+async def main() -> int:
+    """Run the finder; returns the process exit code (0 on success, 1 on any failure)."""
     session_id = f"session-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     run_start = time.time()
     logger = _bootstrap_logger(session_id)
@@ -60,15 +61,11 @@ async def main():
         company_name = input("Enter Company Name:\n> ").strip()
         if not company_name:
             log_print("Company Name cannot be empty. Exiting.")
-            return
+            return 1
 
         company_linkedin = input("Enter Company LinkedIn URL:\n> ").strip()
         company_website = input("Enter Company Website URL:\n> ").strip()
         company_location = input("Enter Company Location (e.g., City, Country):\n> ").strip()
-
-    if not company_name:
-        log_print("Company Name cannot be empty. Exiting.")
-        return
 
     logger.event("pipeline_start", {
         "company_name": company_name,
@@ -152,6 +149,7 @@ async def main():
         log_print(f"   Output Tokens: {usage['total_completion_tokens']} (${usage['cost_output']:.6f})")
         log_print(f"   Total Tokens:  {usage['total_tokens']}")
         log_print(f"   Total Cost:    ${usage['total_cost']:.6f}")
+        return 0
 
     except Exception as e:
         import traceback
@@ -159,6 +157,7 @@ async def main():
         logger.event("pipeline_error", {"error": str(e), "traceback": tb, "company_name": company_name}, component="main")
         log_print(f"\n❌ An error occurred during execution: {e}")
         traceback.print_exc()
+        return 1
 
 
 def run() -> None:
@@ -168,7 +167,9 @@ def run() -> None:
     if sys.platform == 'win32':
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-    asyncio.run(main())
+    code = asyncio.run(main())
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":

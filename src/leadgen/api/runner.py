@@ -3,16 +3,16 @@ Background runners.
 
 Each agent runs as a subprocess launched through its package entry point
 (``python -m leadgen.agents.*``) with the repo root as cwd. Stdout/stderr is teed
-to the terminal and to every connected browser (SSE queues + WebSocket clients).
+to the terminal and to every connected browser (SSE queues).
 """
 
 import asyncio
-import json
 import os
 import queue
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -20,14 +20,14 @@ from fastapi import Request
 from sqlalchemy.exc import SQLAlchemyError
 
 from leadgen import config
-from leadgen.api.parsers import extract_location_from_query, parse_shortlister_excel
+from leadgen.api.parsers import parse_shortlister_excel
 from leadgen.api.state import (
     AgentState,
     linkedin_state,
     shortlister_state,
     visualizer_broker,
-    ws_log_clients,
 )
+from leadgen.core.telemetry.redact import scrub_secrets
 from leadgen.db import repositories as repo
 from leadgen.db.repositories.runs import SAVE_FAILED_EXIT_CODE, SAVE_FAILED_MESSAGE
 from leadgen.db.session import session_scope
@@ -35,10 +35,19 @@ from leadgen.db.session import session_scope
 SHORTLISTER_MODULE = "leadgen.agents.shortlister"
 LINKEDIN_MODULE = "leadgen.agents.linkedin_finder"
 
+# Replay buffer cap per agent run, so a very chatty run cannot grow the API process without bound.
+LOG_BUFFER_MAX_LINES = 5000
+
+# A report counts as produced by this run if written no earlier than the start minus this slack
+# (filesystem mtime granularity).
+REPORT_MTIME_SLACK_SECONDS = 1.0
+
 
 async def broadcast(state: AgentState, line: str) -> None:
-    """Buffer line and push to all live SSE subscriber queues (plus WebSocket clients)."""
+    """Buffer line (bounded) and push to all live SSE subscriber queues."""
     state.log_buffer.append(line)
+    if len(state.log_buffer) > LOG_BUFFER_MAX_LINES:
+        del state.log_buffer[: len(state.log_buffer) - LOG_BUFFER_MAX_LINES]
     dead: List[asyncio.Queue] = []
     for q in list(state.log_queues):
         try:
@@ -48,18 +57,6 @@ async def broadcast(state: AgentState, line: str) -> None:
     for q in dead:
         if q in state.log_queues:
             state.log_queues.remove(q)
-
-    # Also fan-out plain text logs to WS clients as a 'log' envelope
-    ws_envelope = json.dumps({"event_type": "log", "data": {"message": line}})
-    dead_ws = []
-    for ws in list(ws_log_clients):
-        try:
-            await ws.send_text(ws_envelope)
-        except Exception:
-            dead_ws.append(ws)
-    for ws in dead_ws:
-        if ws in ws_log_clients:
-            ws_log_clients.remove(ws)
 
 
 async def send_sentinel(state: AgentState) -> None:
@@ -97,7 +94,7 @@ async def stream_subprocess(
 
     proc = subprocess.Popen(
         cmd,
-        stdin=subprocess.PIPE if stdin_input is not None else None,
+        stdin=subprocess.PIPE if stdin_input is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         cwd=str(cwd),
@@ -134,7 +131,7 @@ async def stream_subprocess(
         if item is None:
             break
 
-        formatted_item = f"[{prefix}] {item}" if prefix else item
+        formatted_item = scrub_secrets(f"[{prefix}] {item}" if prefix else item)
 
         # Tee to terminal
         print(formatted_item, flush=True)
@@ -188,8 +185,8 @@ async def run_shortlister_bg(query: str, run_id: str) -> None:
     state.status = "running"
     state.error = None
     state.user_query = query
-    state.extracted_location = await extract_location_from_query(query)
-    await broadcast(state, f"📍 Extracted target location from query: '{state.extracted_location}'")
+    state.extracted_location = "India"
+    started_at = time.time()
 
     try:
         rc = await stream_subprocess(
@@ -199,9 +196,10 @@ async def run_shortlister_bg(query: str, run_id: str) -> None:
             env_overrides={"PIPELINE_RUN_ID": run_id},
         )
 
-        # The agent writes straight into the served output dir, so just pick up the result
+        # The agent writes straight into the served output dir, so pick up the result - but only a
+        # report this run wrote, never a newer-looking one left over from an earlier run.
         newest = newest_shortlister_report()
-        if newest:
+        if newest and newest.stat().st_mtime >= started_at - REPORT_MTIME_SLACK_SECONDS:
             state.last_excel = str(newest)
             state.companies = parse_shortlister_excel(str(newest))
 
@@ -316,23 +314,25 @@ async def run_linkedin_bg(companies: list, run_id: str, concurrency: int = 10) -
 
 def make_sse_generator(state: AgentState, request: Request):
     async def generator():
-        # Replay buffered lines for reconnecting clients
-        for line in list(state.log_buffer):
-            yield {"event": "log", "data": line}
-
-        # If already finished, send done and exit immediately
-        if state.status not in ("idle", "running"):
-            yield {"event": "done", "data": state.status}
-            return
-
-        # If still idle (run not started), nothing to stream
-        if state.status == "idle":
-            return
-
-        # Subscribe to live updates
-        q: asyncio.Queue = asyncio.Queue(maxsize=2000)
-        state.log_queues.append(q)
+        # Snapshot the replay buffer and subscribe in one synchronous step (no await in between),
+        # so every line is delivered exactly once: from the snapshot or from the queue.
+        status = state.status
+        replay = list(state.log_buffer)
+        q: Optional[asyncio.Queue] = None
+        if status == "running":
+            q = asyncio.Queue(maxsize=2000)
+            state.log_queues.append(q)
         try:
+            # Replay buffered lines for reconnecting clients
+            for line in replay:
+                yield {"event": "log", "data": line}
+
+            if status != "running":
+                # Already finished: send done and exit; still idle: nothing to stream
+                if status != "idle":
+                    yield {"event": "done", "data": status}
+                return
+
             while True:
                 if await request.is_disconnected():
                     break

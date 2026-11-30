@@ -2,8 +2,8 @@
 Process-wide runtime state shared by the routers and the background runners.
 
 All of this lives in memory for the lifetime of the API process: the status of
-each agent's current run, the connected WebSocket clients
-and the visualizer broker that tails the active run's JSONL telemetry.
+each agent's current run and the visualizer broker that tails the active run's
+JSONL telemetry.
 """
 
 import asyncio
@@ -49,8 +49,6 @@ class AgentState:
 shortlister_state = AgentState()
 linkedin_state = AgentState()
 
-# Connected WebSocket clients for structured log streaming
-ws_log_clients: List = []
 
 # Tails the active run's JSONL telemetry and fans it out to /ws/visualizer clients
 visualizer_broker = VisualizerBroker()

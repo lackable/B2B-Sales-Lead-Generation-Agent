@@ -124,14 +124,16 @@ async def download_export(filename: str):
     """Re-download a previously generated export file."""
     safe = Path(filename).name
     path = config.EXPORTS_DIR / safe
-    if not path.exists():
+    if path.suffix.lower() != ".xlsx" or not path.is_file():
         raise HTTPException(404, f"Export '{safe}' not found")
     return FileResponse(str(path), media_type=XLSX_MEDIA_TYPE, filename=safe)
 
 
 @router.post("/reset")
 async def reset_all():
-    """Reset both agent states (does not kill running processes)."""
+    """Reset both agent states; refused while a run is in progress (the subprocess would keep running)."""
+    if "running" in (shortlister_state.status, linkedin_state.status):
+        raise HTTPException(409, "A run is in progress. Wait for it to finish before resetting.")
     shortlister_state.reset()
     linkedin_state.reset()
     return {"status": "reset"}

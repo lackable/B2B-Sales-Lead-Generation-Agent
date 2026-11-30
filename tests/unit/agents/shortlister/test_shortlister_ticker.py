@@ -152,3 +152,16 @@ def test_convert_ticker_unknown_exchange_defaults_to_bse():
 @pytest.mark.parametrize("raw", ["", None])
 def test_convert_ticker_invalid_inputs(raw):
     assert convert_ticker(raw) == ("", "", "")
+
+
+def test_convert_ticker_bare_symbol_defaults_to_nse():
+    assert convert_ticker("TCS") == ("TCS.NS", "TCS", ".NS")
+
+
+def test_emit_swallows_failures_of_the_event_pipeline(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("event pipeline down")
+
+    monkeypatch.setattr(ticker, "emit_event", boom)
+
+    ticker._emit("mcp_error", {"server": "financedatabase"})  # must not raise

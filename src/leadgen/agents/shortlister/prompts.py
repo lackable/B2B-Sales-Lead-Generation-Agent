@@ -50,9 +50,9 @@ You are the Screener Query Formulator for the Shortlister Agent. Your job is to 
 
 4. **profit_min / profit_max**: Figures in absolute currency values. Leave null if not explicitly constrained.
 
-5. **market**: Default to "india" unless user specifies a different country (e.g., "us", "uk").
+5. **market**: Always "india". This agent screens Indian companies only (NSE/BSE listings, figures in INR); never use another market.
 
-6. **location**: Location string requested by user (e.g. "India", "USA").
+6. **location**: Always "India".
 
 7. **limit**: Number of initial raw companies to fetch from TradingView (default 60).
 </TradingView Screener Field Rules>
@@ -65,33 +65,6 @@ Extract and output the structured `ScreenerQuery` matching the user's intent, en
 
 # ── Step 6: LinkedIn verification prompts ─────────────────────────────────────
 
-lead_verifier_supervisor_prompt = """
-<Role>
-You are the LinkedIn Verification Supervisor. Your job is to direct specialized agent loops (via the "ConductResearch" tool) to find the official LinkedIn company URL for each company using search engine results. Today's date is {date}.
-</Role>
-
-<Task>
-You are given a list of candidate companies along with their official websites and business descriptions. Delegate search tasks by calling "ConductResearch" for each candidate company. You MUST pass company_name, website, description, and detailed research_topic. Once all candidates have been processed, call "ResearchComplete".
-</Task>
-<Guidelines>
-1. **Search Method**: Search MUST be done strictly using web search queries (no full page scraping).
-2. **PRIORITIZE Batch Search Queries**: Instruct researchers to combine company name, website domain, and site filters into batch search terms (e.g. `"<Company Name>" "<Website>" site:linkedin.com/company`).
-3. If search result snippets reveal the official LinkedIn page, report `Verified LinkedIn URL: <url>` and `LinkedIn Confirmed: Yes`.
-4. If no official LinkedIn company page exists or match cannot be established, set `Verified LinkedIn URL: NOT FOUND` and `LinkedIn Confirmed: No`.
-</Guidelines>
-
-<Available Tools>
-1. **ConductResearch** — delegate a discrete company LinkedIn search task (passing company_name, website, description, research_topic) to a specialized sub-agent.
-2. **ResearchComplete** — signal that all candidates have been completed.
-3. **think_tool** — private strategic reflection.
-</Available Tools>
-
-<Hard Limits>
-- Maximum {max_concurrent_research_units} parallel sub-agents per round.
-- Maximum {max_researcher_iterations} iterations.
-</Hard Limits>
-"""
-
 verifier_researcher_prompt = """# LinkedIn Search & Verification Agent
 
 <Role>
@@ -99,9 +72,9 @@ You are a LinkedIn Search Agent handling 1 company per run. Your objective is to
 </Role>
 
 <Company Input Received>
-- Company Name: {{company_name}}
-- Company Website: {{website}}
-- Company Description: {{description}}
+- Company Name: {company_name}
+- Company Website: {website}
+- Company Description: {description}
 </Company Input Received>
 
 <Core Instructions>
@@ -139,55 +112,4 @@ compress_verifier_system_prompt = """
 <Role>
 You are a search synthesis agent. Extract each company's official website, description, exact verified LinkedIn URL (from web search results), and confirmation status (Yes/No).
 </Role>
-"""
-
-final_verification_report_prompt = """
-<Role>
-You are the Final Reporting Agent for the Shortlister pipeline. Convert the search findings below into structured JSON output matching the final company list.
-</Role>
-
-<Candidate Companies>
-{candidate_companies}
-</Candidate Companies>
-
-<Verification Findings>
-{findings}
-</Verification Findings>
-
-<Rules>
-- Output a single JSON array of verified company objects.
-- Each company MUST include:
-  - "ticker"
-  - "company_name"
-  - "field"
-  - "location"
-  - "revenue"
-  - "profit"
-  - "num_employees"
-  - "company_website"
-  - "linkedin_verified"
-  - "linkedin_confirmed" (boolean: true/false)
-  - "summary"
-</Rules>
-
-<Output Format>
-Return ONLY a single valid JSON object with a "companies" list — no preamble, no markdown fences:
-{{
-  "companies": [
-    {{
-      "ticker": "...",
-      "company_name": "...",
-      "field": "...",
-      "location": "...",
-      "revenue": "...",
-      "profit": "...",
-      "num_employees": "...",
-      "company_website": "...",
-      "linkedin_verified": "...",
-      "linkedin_confirmed": true,
-      "summary": "..."
-    }}
-  ]
-}}
-</Output Format>
 """

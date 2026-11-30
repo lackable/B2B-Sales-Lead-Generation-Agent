@@ -27,7 +27,7 @@ def export_contacts_excel(
     if not safe_company:
         safe_company = "Company"
         
-    if safe_company.lower() in session_id.lower():
+    if session_id.lower().endswith(f"-{safe_company.lower()}"):
         filename = f"contacts_{session_id}.xlsx"
     else:
         filename = f"contacts_{safe_company}_{session_id}.xlsx"

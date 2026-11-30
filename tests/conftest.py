@@ -88,15 +88,13 @@ def db_run(auth_db):
 
 @pytest.fixture
 def api_state_reset():
-    """Reset the API singletons (agent states, WS clients) around a test."""
+    """Reset the API singletons (agent states, rate limits) around a test."""
     api_state.shortlister_state.reset()
     api_state.linkedin_state.reset()
-    api_state.ws_log_clients.clear()
     rate_limit.reset_limits()
     yield
     api_state.shortlister_state.reset()
     api_state.linkedin_state.reset()
-    api_state.ws_log_clients.clear()
     rate_limit.reset_limits()
 
 

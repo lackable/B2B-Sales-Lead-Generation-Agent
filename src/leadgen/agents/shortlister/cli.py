@@ -33,7 +33,8 @@ def _bootstrap_logger(session_id: str):
     return logger
 
 
-async def main():
+async def main() -> int:
+    """Run the pipeline; returns the process exit code (0 on success, 1 on any failure)."""
     parser = argparse.ArgumentParser(description="Shortlister Agent")
     parser.add_argument(
         "query",
@@ -56,7 +57,7 @@ async def main():
     if not user_input.strip():
         logger.event("pipeline_error", {"error": "Empty input. Exiting."}, component="main")
         print("❌ Empty input. Exiting.")
-        return
+        return 1
 
     logger.event("pipeline_start", {
         "user_query": user_input,
@@ -123,11 +124,11 @@ async def main():
         print(f"\n🏆 FINAL SHORTLIST SUMMARY ({len(verified_companies)} Companies):")
         print("-" * 80)
         for idx, comp in enumerate(verified_companies, 1):
-            name = comp.get('name') or comp.get('company_name')
-            ticker = comp.get('ticker')
+            name = comp.get('name') or comp.get('company_name') or "N/A"
+            ticker = comp.get('ticker') or "N/A"
             rev = f"{comp.get('revenue_ttm', 0):,.0f}" if comp.get('revenue_ttm') else "N/A"
-            web = comp.get('website')
-            li = comp.get('linkedin_verified')
+            web = comp.get('website') or "N/A"
+            li = comp.get('linkedin_verified') or "N/A"
             conf = "Confirmed ✅" if comp.get('linkedin_confirmed') else "Unverified ⚠️"
             print(f" {idx:02d}. {name:<28} ({ticker:<8}) | Rev: {rev:<16} | Web: {web:<30} | LinkedIn: {li} [{conf}]")
 
@@ -139,6 +140,7 @@ async def main():
         print(f"   ├─ Total API Cost:     ${usage['total_cost']:.6f}")
         print(f"   └─ Event Log File:     {pipeline_logger.log_store.log_file}")
         print("=" * 80 + "\n")
+        return 0
 
     except Exception as e:
         import traceback
@@ -146,6 +148,7 @@ async def main():
         logger.event("pipeline_error", {"error": str(e), "traceback": tb}, component="main")
         print(f"\n❌ An error occurred during execution: {e}")
         traceback.print_exc()
+        return 1
 
 
 def run() -> None:
@@ -155,7 +158,9 @@ def run() -> None:
     if sys.platform == 'win32':
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-    asyncio.run(main())
+    code = asyncio.run(main())
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":

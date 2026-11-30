@@ -87,6 +87,52 @@ class TestSubscription:
         assert queue_.get_nowait() == "third"
 
 
+class _MisbehavingQueue:
+    """Reports itself full, then loses the race: nothing to drop, or no room after dropping."""
+
+    def __init__(self, *, empty_on_drop=False, full_on_put=False):
+        self.empty_on_drop = empty_on_drop
+        self.full_on_put = full_on_put
+        self.put = []
+
+    def full(self):
+        return True
+
+    def get_nowait(self):
+        if self.empty_on_drop:
+            raise asyncio.QueueEmpty
+        return "dropped"
+
+    def put_nowait(self, payload):
+        if self.full_on_put:
+            raise asyncio.QueueFull
+        self.put.append(payload)
+
+
+class TestPublishRaces:
+    @pytest.mark.asyncio
+    async def test_publish_survives_a_queue_that_drains_between_the_check_and_the_drop(self, broker):
+        racing = _MisbehavingQueue(empty_on_drop=True)
+        healthy = broker.subscribe()
+        broker.clients.add(racing)
+
+        await broker.publish({"n": 1})
+
+        assert racing.put == [{"n": 1}]
+        assert healthy.get_nowait() == {"n": 1}
+
+    @pytest.mark.asyncio
+    async def test_publish_survives_a_queue_that_refills_before_the_put(self, broker):
+        racing = _MisbehavingQueue(full_on_put=True)
+        healthy = broker.subscribe()
+        broker.clients.add(racing)
+
+        await broker.publish({"n": 2})
+
+        assert racing.put == []
+        assert healthy.get_nowait() == {"n": 2}
+
+
 class TestBeginRun:
     @pytest.mark.asyncio
     async def test_publishes_run_started_and_prepares_the_tail(self, broker, jsonl_path):
@@ -322,6 +368,44 @@ class TestTailJsonl:
             assert (await asyncio.wait_for(queue_.get(), timeout=10))["control"] == "run_completed"
         finally:
             await stop_tail(broker)
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_log_file_is_treated_as_no_new_data(self, broker, jsonl_path, monkeypatch):
+        jsonl_path.write_text(json.dumps({"seq": 1}) + "\n", encoding="utf-8")
+
+        def locked(self, *args, **kwargs):
+            raise OSError("file is locked")
+
+        monkeypatch.setattr(type(jsonl_path), "open", locked)
+        queue_ = broker.subscribe()
+
+        try:
+            await broker.begin_run("run-locked", jsonl_path)
+            assert (await asyncio.wait_for(queue_.get(), timeout=5))["control"] == "run_started"
+
+            await broker.mark_process_done("run-locked", "done")
+
+            completed = await asyncio.wait_for(queue_.get(), timeout=10)
+            assert completed["control"] == "run_completed"
+            assert queue_.empty() is True  # the unreadable event was never published
+        finally:
+            await stop_tail(broker)
+
+    @pytest.mark.asyncio
+    async def test_cancelling_a_running_tail_ends_it_without_a_completion_event(self, broker, jsonl_path):
+        jsonl_path.write_text("", encoding="utf-8")
+        queue_ = broker.subscribe()
+
+        await broker.begin_run("run-cancel", jsonl_path)
+        assert (await asyncio.wait_for(queue_.get(), timeout=5))["control"] == "run_started"
+        await asyncio.sleep(0.25)  # let the tail loop run at least once
+        task = broker.tail_task
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert queue_.empty() is True
 
     @pytest.mark.asyncio
     async def test_tail_task_finishes_after_run_completed(self, broker, jsonl_path):

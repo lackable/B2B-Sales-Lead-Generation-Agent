@@ -215,3 +215,38 @@ def test_decision_makers_grouped_per_company_in_sorted_order():
     assert ws.cell(row=1, column=1).value == "  ▸ Acme  (1 contacts)"
     # Acme: banner(1) + subheader(2) + contact(3) + spacer(4) -> Zeta banner at row 5
     assert ws.cell(row=5, column=1).value == "  ▸ Zeta  (1 contacts)"
+
+
+def test_decision_makers_group_company_names_case_insensitively():
+    dms = [
+        {"company_name": "Acme", "name": "Jane"},
+        {"company_name": "Beta", "name": "Bea"},
+        {"company_name": "ACME", "name": "John"},
+        {"company_name": " acme ", "name": "Joan"},
+    ]
+    email_store = {("acme", "john"): "john@acme.com"}
+    ws = _load([{"company_name": "Acme"}], dms, email_store)["Decision Makers"]
+
+    # One Acme banner holding all three spellings, then Beta: banner + subheader + 3 contacts + spacer.
+    assert ws.cell(row=1, column=1).value == "  ▸ Acme  (3 contacts)"
+    assert [ws.cell(row=r, column=2).value for r in (3, 4, 5)] == ["Jane", "John", "Joan"]
+    assert ws.cell(row=4, column=5).value == "john@acme.com"
+    assert ws.cell(row=7, column=1).value == "  ▸ Beta  (1 contacts)"
+
+
+def test_decision_makers_tolerate_missing_company_and_person_names():
+    dms = [
+        {"company_name": None, "name": None, "position": "CEO"},
+        {"name": "Nameless Co Person"},
+        {"company_name": "Acme", "name": None},
+    ]
+
+    workbook = _load([{"company_name": "Acme"}], dms, {})
+    ws = workbook["Decision Makers"]
+
+    banners = [ws.cell(row=r, column=1).value for r in range(1, ws.max_row + 1)]
+    banners = [value for value in banners if "▸" in str(value)]
+    assert banners == ["  ▸ Unknown Company  (2 contacts)", "  ▸ Acme  (1 contacts)"]
+    data_sheet = workbook["_dm_data"]
+    assert [data_sheet.cell(row=r, column=1).value for r in (2, 3, 4)] == [None, None, "Acme"]
+    assert [data_sheet.cell(row=r, column=3).value for r in (2, 3, 4)] == ["CEO", None, None]

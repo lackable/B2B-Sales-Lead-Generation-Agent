@@ -88,16 +88,6 @@ def test_routers_share_the_module_level_singletons():
     assert exports_router.linkedin_state is api_state.linkedin_state
 
 
-def test_ws_log_clients_starts_as_an_empty_list(api_state_reset):
-    assert isinstance(api_state.ws_log_clients, list)
-    assert api_state.ws_log_clients == []
-
-    client = object()
-    api_state.ws_log_clients.append(client)
-
-    assert api_state.ws_log_clients == [client]
-
-
 def test_visualizer_broker_is_a_broker_instance():
     broker = api_state.visualizer_broker
 
