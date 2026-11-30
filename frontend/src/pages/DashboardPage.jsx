@@ -29,12 +29,15 @@ export default function DashboardPage() {
   const [shortlisterStatus, setShortlisterStatus] = useState('idle');
   const [shortlisterError, setShortlisterError] = useState(null);
   const [shortlisterStreaming, setShortlisterStreaming] = useState(false);
+  // Changes per run start so a new run remounts LogStream even after a stream error left it on screen.
+  const [shortlisterRunKey, setShortlisterRunKey] = useState(0);
   const [companies, setCompanies] = useState([]);
 
   // ── LinkedIn Finder state ────────────────────────────────────────
   const [linkedinStatus, setLinkedinStatus] = useState('idle');
   const [linkedinError, setLinkedinError] = useState(null);
   const [linkedinStreaming, setLinkedinStreaming] = useState(false);
+  const [linkedinRunKey, setLinkedinRunKey] = useState(0);
   const [currentCompany, setCurrentCompany] = useState(null);
   const [linkedinProgress, setLinkedinProgress] = useState({ completed: 0, total: 0 });
   const [resetError, setResetError] = useState(null);
@@ -116,6 +119,7 @@ export default function DashboardPage() {
       }
 
       setShortlisterStatus('running');
+      setShortlisterRunKey(k => k + 1);
       setShortlisterStreaming(true);
     } catch (e) {
       setShortlisterStatus('error');
@@ -148,6 +152,7 @@ export default function DashboardPage() {
       }
 
       setLinkedinStatus('running');
+      setLinkedinRunKey(k => k + 1);
       setLinkedinStreaming(true);
     } catch (e) {
       setLinkedinStatus('error');
@@ -246,9 +251,10 @@ export default function DashboardPage() {
 
           {shortlisterStreaming && (
             <LogStream
+              key={shortlisterRunKey}
               url={`${API}/shortlister/stream`}
               active={shortlisterStreaming}
-              onDone={() => setShortlisterStreaming(false)}
+              onDone={(s) => s === 'done' && setShortlisterStreaming(false)}
               label="Shortlister Execution Log"
             />
           )}
@@ -315,9 +321,10 @@ export default function DashboardPage() {
 
             {linkedinStreaming && (
               <LogStream
+                key={linkedinRunKey}
                 url={`${API}/linkedin/stream`}
                 active={linkedinStreaming}
-                onDone={() => setLinkedinStreaming(false)}
+                onDone={(s) => s === 'done' && setLinkedinStreaming(false)}
                 label="LinkedIn Finder Execution Log"
               />
             )}

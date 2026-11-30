@@ -11,7 +11,7 @@ const COMPANIES = [
 ];
 
 function report(filename) {
-  return { filename, download_url: `/linkedin/files/${filename}` };
+  return { filename, download_url: `/linkedin/download/${filename}` };
 }
 
 function mockReports(...filenames) {
@@ -125,7 +125,7 @@ describe('report downloads', () => {
     expect(screen.getByText('(1 Excel report available)')).toBeInTheDocument();
 
     await user.click(button);
-    expect(open).toHaveBeenCalledWith(`${API}/linkedin/files/contacts_Acme_Corp_default_session.xlsx`, '_blank');
+    expect(open).toHaveBeenCalledWith(`${API}/linkedin/download/contacts_Acme_Corp_default_session.xlsx`, '_blank');
   });
 
   test('keeps working when the report listing fails', async () => {
@@ -199,6 +199,46 @@ describe('report downloads', () => {
 
       expect(await within(rowFor('Tata Motors')).findByRole('button', { name: /Download Excel/ })).toBeInTheDocument();
       expect(within(rowFor('Verylongcompanyname Inc')).getByRole('button', { name: /Download Excel/ })).toBeInTheDocument();
+    });
+
+    test('a company whose name starts another name only gets its own report', async () => {
+      mockReports(
+        'contacts_Tata_Motors_session-1-TataMotors.xlsx',
+        'contacts_session-1-Tata.xlsx',
+        'contacts_Tata_Motors_default_session.xlsx',
+        'contacts_Tata_default_session.xlsx',
+      );
+      renderPanel({ companies: [{ company_name: 'Tata' }, { company_name: 'Tata Motors' }] });
+
+      const tata = await within(rowFor('Tata')).findByRole('button', { name: /Download Excel/ });
+      expect(tata).toHaveAttribute('title', 'Download contacts_session-1-Tata.xlsx');
+      expect(within(rowFor('Tata Motors')).getByRole('button', { name: /Download Excel/ })).toHaveAttribute(
+        'title', 'Download contacts_Tata_Motors_session-1-TataMotors.xlsx',
+      );
+    });
+
+    test('Tata shows no download when only Tata Motors has a report', async () => {
+      mockReports('contacts_Tata_Motors_session-1-TataMotors.xlsx', 'contacts_Tata_Motors_default_session.xlsx');
+      renderPanel({ companies: [{ company_name: 'Tata' }, { company_name: 'Tata Motors' }] });
+
+      expect(await within(rowFor('Tata Motors')).findByRole('button', { name: /Download Excel/ })).toBeInTheDocument();
+      expect(within(rowFor('Tata')).queryByRole('button', { name: /Download Excel/ })).not.toBeInTheDocument();
+    });
+
+    test('subgraph files of companies sharing their first 15 letters stay apart', async () => {
+      mockReports(
+        'contacts_Larsen_and_Toubro_Infotech_session-1-LarsenandToubro.xlsx',
+        'contacts_Larsen_and_Toubro_session-1-LarsenandToubro.xlsx',
+      );
+      renderPanel({
+        companies: [{ company_name: 'Larsen and Toubro' }, { company_name: 'Larsen and Toubro Infotech' }],
+      });
+
+      const lt = await within(rowFor('Larsen and Toubro')).findByRole('button', { name: /Download Excel/ });
+      expect(lt).toHaveAttribute('title', 'Download contacts_Larsen_and_Toubro_session-1-LarsenandToubro.xlsx');
+      expect(within(rowFor('Larsen and Toubro Infotech')).getByRole('button', { name: /Download Excel/ })).toHaveAttribute(
+        'title', 'Download contacts_Larsen_and_Toubro_Infotech_session-1-LarsenandToubro.xlsx',
+      );
     });
 
     test('short names such as ACT or CON do not match other companies files', async () => {

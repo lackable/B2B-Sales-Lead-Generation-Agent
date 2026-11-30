@@ -241,9 +241,11 @@ function CompanyRow({ index, company, checked, disabled, status, reports, onTogg
 /**
  * Rebuilds the backend's report naming (core/exporters/contacts.py and the
  * in-process subgraph in agents/shortlister/graph.py) so a company only ever
- * matches its own workbook:
- *   contacts_<safe>_<session>.xlsx   CLI run and legacy default_session
- *   contacts_<session>-<short>.xlsx  in-process subgraph (<short> = alphanumerics, max 15)
+ * matches its own workbook. Session ids always start with "session-":
+ *   contacts_<safe>_session-<...>.xlsx    CLI run
+ *   contacts_<safe>_default_session.xlsx  legacy
+ *   contacts_session-<...>-<short>.xlsx   subgraph, when the session id already ends
+ *                                         with the name (<short> = alphanumerics, max 15)
  */
 function findMatchingReport(company, reports) {
   if (!reports || reports.length === 0) return null;
@@ -255,7 +257,11 @@ function findMatchingReport(company, reports) {
 
   return reports.find((r) => {
     const file = r.filename.toLowerCase();
-    return file.startsWith(prefix) || file.endsWith(suffix);
+    return (
+      file.startsWith(`${prefix}session-`) ||
+      file === `${prefix}default_session.xlsx` ||
+      (file.startsWith('contacts_session-') && file.endsWith(suffix))
+    );
   }) ?? null;
 }
 

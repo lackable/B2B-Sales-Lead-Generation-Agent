@@ -57,9 +57,9 @@ describe('request shapes', () => {
 describe('401 handling', () => {
   // Public bootstrap/recovery calls must not be treated as an expired session.
   const PUBLIC = ['fetchSetupStatus', 'setupAdmin', 'login', 'fetchMe', 'resetPassword'];
-  const GUARDED = [
-    'logout', 'changePassword', 'regenerateRecoveryCode', 'listUsers', 'createUser', 'updateUser', 'revokeUserSessions',
-  ];
+  const GUARDED = ['logout', 'listUsers', 'createUser', 'updateUser', 'revokeUserSessions'];
+  // A 401 here may just mean a wrong password, so only the rejection is pinned.
+  const PASSWORD_CHECKED = ['changePassword', 'regenerateRecoveryCode'];
   const ARGS = Object.fromEntries(REQUESTS.map(([name, args]) => [name, args]));
 
   test.each(PUBLIC)('%s does not trigger the unauthorized handler', async (name) => {
@@ -80,6 +80,12 @@ describe('401 handling', () => {
     await expect(authApi[name](...ARGS[name])).rejects.toMatchObject({ status: 401 });
 
     expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(PASSWORD_CHECKED)('%s rejects with the 401', async (name) => {
+    fetchMock.mockResolvedValue(jsonResponse({ detail: 'no' }, { status: 401 }));
+
+    await expect(authApi[name](...ARGS[name])).rejects.toMatchObject({ status: 401 });
   });
 });
 

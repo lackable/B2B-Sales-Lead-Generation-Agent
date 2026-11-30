@@ -384,6 +384,29 @@ describe('smart enrichment', () => {
     expect(await screen.findByText('No emails found.')).toBeInTheDocument();
   });
 
+  test('names companies whose email count could not be checked instead of saying nothing was found', async () => {
+    routes['POST /hunter/smart-enrich'] = jsonResponse({ unchecked_companies: ['Acme Corp', 'Beta Ltd'] });
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByText('Ada Lovelace');
+
+    await user.click(screen.getByRole('button', { name: /Smart Email Enrichment/ }));
+
+    expect(await screen.findByText('❔ Could not check: Acme Corp, Beta Ltd')).toBeInTheDocument();
+    expect(screen.queryByText('No emails found.')).not.toBeInTheDocument();
+  });
+
+  test('adds the unchecked companies to the rest of the summary', async () => {
+    routes['POST /hunter/smart-enrich'] = jsonResponse({ total_emails_found: 1, unchecked_companies: ['Acme Corp'] });
+    const user = userEvent.setup();
+    renderPanel();
+    await screen.findByText('Ada Lovelace');
+
+    await user.click(screen.getByRole('button', { name: /Smart Email Enrichment/ }));
+
+    expect(await screen.findByText(/1 email found/)).toHaveTextContent('✅ 1 email found · ❔ Could not check: Acme Corp');
+  });
+
   test('pluralises the found count', async () => {
     routes['POST /hunter/smart-enrich'] = jsonResponse({ total_emails_found: 3 });
     const user = userEvent.setup();

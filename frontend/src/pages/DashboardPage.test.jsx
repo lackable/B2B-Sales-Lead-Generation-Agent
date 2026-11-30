@@ -26,11 +26,20 @@ let routes;
 let fetchMock;
 
 function useRoutes(overrides = {}) {
+  // Like the backend: a pipeline reports "idle" until its run has been started.
+  let shortlisterStarted = false;
+  let linkedinStarted = false;
   routes = {
-    'POST /shortlister/run': jsonResponse({ status: 'started' }),
-    'GET /shortlister/status': jsonResponse({ status: 'running' }),
-    'POST /linkedin/run': jsonResponse({ status: 'started' }),
-    'GET /linkedin/status': jsonResponse({ status: 'running' }),
+    'POST /shortlister/run': () => {
+      shortlisterStarted = true;
+      return jsonResponse({ status: 'started' });
+    },
+    'GET /shortlister/status': () => jsonResponse({ status: shortlisterStarted ? 'running' : 'idle' }),
+    'POST /linkedin/run': () => {
+      linkedinStarted = true;
+      return jsonResponse({ status: 'started' });
+    },
+    'GET /linkedin/status': () => jsonResponse({ status: linkedinStarted ? 'running' : 'idle' }),
     'GET /linkedin/files': jsonResponse({ files: [] }),
     'GET /linkedin/decision-makers': jsonResponse({ decision_makers: [] }),
     'POST /reset': jsonResponse({ status: 'reset' }),
@@ -184,15 +193,28 @@ describe('shortlister run', () => {
     expect(calls('GET', '/shortlister/status').length).toBeGreaterThanOrEqual(3);
   });
 
-  test('a stream failure ends the stream so the next run can open a new one', async () => {
-    routes['GET /shortlister/status'] = jsonResponse({ status: 'running' });
+  test('a stream failure keeps the log and its Error label on screen while the run continues', async () => {
     const user = userWithTimers();
     renderDashboard();
     await startShortlister(user, 'first');
     await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    act(() => FakeEventSource.last.emit('log', 'Processing: Acme Corp'));
 
     act(() => FakeEventSource.last.fail());
-    expect(screen.queryByText('Shortlister Execution Log')).not.toBeInTheDocument();
+
+    const console = screen.getByText('Shortlister Execution Log').closest('.log-stream-wrapper');
+    expect(within(console).getByText('Processing: Acme Corp')).toBeInTheDocument();
+    expect(within(console).getByText('Error')).toBeInTheDocument();
+    expect(FakeEventSource.instances).toHaveLength(1);
+  });
+
+  test('the next run after a stream failure opens a fresh stream with a fresh console', async () => {
+    const user = userWithTimers();
+    renderDashboard();
+    await startShortlister(user, 'first');
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    act(() => FakeEventSource.last.emit('log', 'Processing: Acme Corp'));
+    act(() => FakeEventSource.last.fail());
 
     // The run itself finished while the stream was down; start another one.
     routes['GET /shortlister/status'] = jsonResponse({ status: 'done', companies: [COMPANY] });
@@ -203,7 +225,9 @@ describe('shortlister run', () => {
     await user.click(screen.getByRole('button', { name: 'Run Shortlister' }));
 
     await waitFor(() => expect(FakeEventSource.instances).toHaveLength(2));
-    expect(screen.getByText('Shortlister Execution Log')).toBeInTheDocument();
+    const console = screen.getByText('Shortlister Execution Log').closest('.log-stream-wrapper');
+    expect(within(console).queryByText('Processing: Acme Corp')).not.toBeInTheDocument();
+    expect(within(console).queryByText('Error')).not.toBeInTheDocument();
   });
 
   test('a finished stream hides the log console', async () => {
@@ -260,6 +284,28 @@ describe('linkedin finder run', () => {
     expect(notice).toHaveTextContent('var/runs/linkedin/');
     expect(notice.textContent).not.toContain('Linkedin Finder Agent/output');
     expect(screen.queryByText(/completed\)/)).not.toBeInTheDocument();
+  });
+
+  test('a LinkedIn stream failure keeps the log on screen and the next run opens a new stream', async () => {
+    const user = userWithTimers();
+    await reachLinkedinPhase(user);
+    await user.click(screen.getByRole('button', { name: 'Run LinkedIn Finder' }));
+    const linkedinStreams = () => FakeEventSource.instances.filter((es) => es.url === `${API}/linkedin/stream`);
+    await waitFor(() => expect(linkedinStreams()).toHaveLength(1));
+    act(() => linkedinStreams()[0].emit('log', 'Searching Acme Corp'));
+
+    act(() => linkedinStreams()[0].fail());
+
+    const console = screen.getByText('LinkedIn Finder Execution Log').closest('.log-stream-wrapper');
+    expect(within(console).getByText('Searching Acme Corp')).toBeInTheDocument();
+    expect(within(console).getByText('Error')).toBeInTheDocument();
+
+    routes['GET /linkedin/status'] = jsonResponse({ status: 'done' });
+    await act(() => vi.advanceTimersByTimeAsync(2100));
+    await screen.findByText(/LinkedIn Finder completed/);
+    await user.click(screen.getByRole('button', { name: 'Run LinkedIn Finder' }));
+
+    await waitFor(() => expect(linkedinStreams()).toHaveLength(2));
   });
 
   test('a failed LinkedIn run surfaces the backend error', async () => {

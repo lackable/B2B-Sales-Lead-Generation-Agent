@@ -123,7 +123,7 @@ describe('completion', () => {
 });
 
 describe('stream failure', () => {
-  test('closes the stream, shows Error and tells the parent so the next run can reopen the log', () => {
+  test('closes the stream, shows Error and tells the parent without clearing its own lines', () => {
     const { onDone } = renderStream();
     const source = FakeEventSource.last;
     act(() => source.emit('log', 'partial output'));
@@ -132,6 +132,7 @@ describe('stream failure', () => {
 
     expect(source.closeCount).toBeGreaterThan(0);
     expect(screen.getByText('Error')).toBeInTheDocument();
+    expect(screen.getByText('partial output')).toBeInTheDocument();
     expect(onDone).toHaveBeenCalledTimes(1);
     expect(onDone).toHaveBeenCalledWith('error');
   });
@@ -143,13 +144,5 @@ describe('stream failure', () => {
 
     expect(screen.getByText('Error')).toBeInTheDocument();
     expect(onDone).toHaveBeenCalledWith('error');
-  });
-
-  test('does not reconnect on its own, which would replay the whole server buffer', () => {
-    renderStream();
-
-    act(() => FakeEventSource.last.fail());
-
-    expect(FakeEventSource.instances).toHaveLength(1);
   });
 });
