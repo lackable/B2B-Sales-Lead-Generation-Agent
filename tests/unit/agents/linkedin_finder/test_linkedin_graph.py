@@ -5,7 +5,9 @@ No network, no LLM and no MCP: every module-level collaborator is monkeypatched.
 
 import json
 import logging
+import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import openpyxl
@@ -114,14 +116,21 @@ class FakeChatModel:
 
 
 class ScriptedInvoker:
-    """Replaces ``invoke_model_with_rate_limit_retry`` with a deterministic queue."""
+    """Replaces ``invoke_model_with_rate_limit_retry`` with a deterministic queue.
 
-    def __init__(self, *responses):
+    Model factories are resolved the way the real helper does (called with the current deployment name),
+    so ``calls[n]["model"]`` is the model that would have been invoked and ``calls[n]["factory"]`` the callable.
+    """
+
+    def __init__(self, *responses, deployment="dep-1"):
         self.responses = list(responses)
         self.calls = []
+        self.deployment = deployment
 
     async def __call__(self, model_or_factory, input_data, **kwargs):
-        self.calls.append({"model": model_or_factory, "messages": input_data, "kwargs": kwargs})
+        factory = model_or_factory if callable(model_or_factory) else None
+        model = model_or_factory(self.deployment) if factory else model_or_factory
+        self.calls.append({"model": model, "factory": factory, "messages": input_data, "kwargs": kwargs})
         outcome = self.responses.pop(0)
         if isinstance(outcome, BaseException):
             raise outcome
@@ -166,65 +175,15 @@ def install_fake_httpx_client(monkeypatch, response=None, get_error=None, reques
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# _parse_decision_makers_from_text
+# _emit
 # ──────────────────────────────────────────────────────────────────────────────
-class TestParseDecisionMakersFromText:
-    def test_parses_fenced_json_list(self):
-        text = (
-            "Some preamble\n"
-            '```json\n[{"name": "Jane Doe", "position": "CEO", "linkedin_url": "https://linkedin.com/in/jane"}]\n```\n'
-            "trailing prose"
-        )
+def test_emit_swallows_failures_of_the_event_pipeline(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("event pipeline down")
 
-        assert linkedin_graph._parse_decision_makers_from_text(text) == [
-            {"name": "Jane Doe", "position": "CEO", "linkedin_url": "https://linkedin.com/in/jane"}
-        ]
+    monkeypatch.setattr(registry, "emit_event", boom)
 
-    def test_parses_fenced_dict_with_decision_makers_wrapper(self):
-        text = '```json\n{"decision_makers": [{"name": "A"}, {"name": "B"}]}\n```'
-
-        assert linkedin_graph._parse_decision_makers_from_text(text) == [{"name": "A"}, {"name": "B"}]
-
-    def test_parses_single_fenced_dict_without_wrapper(self):
-        text = '```json\n{"name": "Solo", "position": "Founder"}\n```'
-
-        assert linkedin_graph._parse_decision_makers_from_text(text) == [{"name": "Solo", "position": "Founder"}]
-
-    def test_parses_every_fenced_block_in_order(self):
-        text = (
-            '```json\n[{"name": "First"}]\n```\n'
-            "noise between blocks\n"
-            '```json\n{"decision_makers": [{"name": "Second"}]}\n```\n'
-            '```json\n{"name": "Third"}\n```'
-        )
-
-        assert linkedin_graph._parse_decision_makers_from_text(text) == [
-            {"name": "First"},
-            {"name": "Second"},
-            {"name": "Third"},
-        ]
-
-    def test_invalid_json_block_is_ignored_but_valid_blocks_survive(self):
-        text = '```json\n{not: valid, json,}\n```\n```json\n[{"name": "Valid"}]\n```'
-
-        assert linkedin_graph._parse_decision_makers_from_text(text) == [{"name": "Valid"}]
-
-    def test_text_without_any_fenced_block_returns_empty_list(self):
-        assert linkedin_graph._parse_decision_makers_from_text("no json here, just prose") == []
-        assert linkedin_graph._parse_decision_makers_from_text("") == []
-
-    def test_unfenced_json_is_not_picked_up(self):
-        assert linkedin_graph._parse_decision_makers_from_text('[{"name": "unfenced"}]') == []
-
-    def test_non_list_json_scalars_are_ignored(self):
-        text = "```json\n123\n```\n```json\n\"a string\"\n```\n```json\nnull\n```\n```json\ntrue\n```\n```json\n1.5\n```"
-
-        assert linkedin_graph._parse_decision_makers_from_text(text) == []
-
-    def test_dict_with_non_list_decision_makers_key_is_kept_as_is(self):
-        text = '```json\n{"decision_makers": "not-a-list"}\n```'
-
-        assert linkedin_graph._parse_decision_makers_from_text(text) == [{"decision_makers": "not-a-list"}]
+    linkedin_graph._emit("node_enter", {"node_name": "x"})  # must not raise
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -501,7 +460,10 @@ class TestSerpSearch:
         assert tool_error == {"tool_name": "serp_search", "company": "Acme Corp", "error": str(error)}
         tool_error_record = next(r for r in events.records if r["event_type"] == "tool_error")
         assert tool_error_record["level"] == logging.WARNING
-        assert events.payloads("node_exit") == []
+        # the node still closes: a node_enter without a node_exit would leave the visualizer tile "running"
+        node_exit = events.single("node_exit")
+        assert node_exit["node_name"] == "serp_search"
+        assert node_exit["error"] == str(error)
 
     @pytest.mark.asyncio
     async def test_transport_exception_is_caught_too(self, monkeypatch, events):
@@ -513,6 +475,31 @@ class TestSerpSearch:
 
         assert result == {"serp_raw_response": {}, "ai_overview": f"SerpAPI Error: {error}"}
         assert events.single("tool_error")["error"] == str(error)
+
+    @pytest.mark.asyncio
+    async def test_api_key_in_exception_text_never_reaches_logs_events_or_state(self, monkeypatch, events, capsys):
+        monkeypatch.setattr(app_config, "SERPAPI_API_KEY", "sk-live-123")
+        error = httpx.ConnectError("GET https://serpapi.com/search?q=acme&api_key=sk-live-123&engine=google failed")
+        install_fake_httpx_client(monkeypatch, get_error=error)
+
+        result = await linkedin_graph.serp_search(serp_state(), {})
+
+        assert result["ai_overview"] == (
+            "SerpAPI Error: GET https://serpapi.com/search?q=acme&api_key=***&engine=google failed"
+        )
+        assert "sk-live-123" not in json.dumps(events.records, default=str)
+        assert "sk-live-123" not in capsys.readouterr().out
+        assert "api_key=***" in events.single("tool_error")["error"]
+
+    @pytest.mark.asyncio
+    async def test_without_api_key_the_node_still_emits_node_exit(self, monkeypatch, events):
+        monkeypatch.setattr(app_config, "SERPAPI_API_KEY", None)
+
+        await linkedin_graph.serp_search(serp_state(), {})
+
+        node_exit = events.single("node_exit")
+        assert node_exit["node_name"] == "serp_search"
+        assert node_exit["step_num"] == 2
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -578,6 +565,17 @@ class TestExecuteToolSafely:
         assert len(tool.calls) == 1
 
     @pytest.mark.asyncio
+    async def test_tool_error_text_never_carries_the_mcp_token(self, monkeypatch, capsys):
+        monkeypatch.setattr(bright_data_module, "reset_bright_data_tools", _unexpected_call("reset"))
+        monkeypatch.setattr(bright_data_module, "get_bright_data_tools", _unexpected_call("get_bright_data_tools"))
+        tool = FakeTool(SCRAPE_TOOL_NAME, error=ValueError("400 Bad Request for url 'https://mcp.example.com/mcp?token=BD-SECRET'"))
+
+        result = await linkedin_graph.execute_tool_safely(tool, {}, {})
+
+        assert "BD-SECRET" not in result
+        assert "BD-SECRET" not in capsys.readouterr().out
+
+    @pytest.mark.asyncio
     async def test_connection_error_reports_error_when_no_fresh_tool_matches(self, monkeypatch):
         resets = []
 
@@ -638,6 +636,18 @@ class TestExecuteToolSafely:
 
         assert result == "Error executing tool: boom"
         assert "failed on attempt 1" in capsys.readouterr().out
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_retries", [0, -1])
+    async def test_no_attempts_returns_the_same_error_string_shape(self, max_retries):
+        tool = FakeTool(SCRAPE_TOOL_NAME)
+
+        result = await linkedin_graph.execute_tool_safely(tool, {}, {}, max_retries=max_retries)
+
+        assert isinstance(result, str)
+        assert result.startswith("Error executing tool: ")
+        assert tool.calls == []
 
 
 def _unexpected_call(label):
@@ -719,7 +729,7 @@ class TestResearchLoop:
         assert events.single("node_enter")["decision_makers_count"] == 4
 
     @pytest.mark.asyncio
-    async def test_tool_loading_failure_exits_to_output_node(self, monkeypatch, capsys):
+    async def test_tool_loading_failure_exits_to_output_node(self, monkeypatch, capsys, events):
         async def failing_get_tools(*args, **kwargs):
             raise RuntimeError("MCP down")
 
@@ -730,6 +740,18 @@ class TestResearchLoop:
         assert cmd.goto == "output_node"
         assert cmd.update is None
         assert "Could not load BrightData tools: MCP down" in capsys.readouterr().out
+        assert events.single("node_exit")["exit_reason"] == "tools_unavailable"
+
+    @pytest.mark.asyncio
+    async def test_tool_loading_failure_does_not_print_the_mcp_token(self, monkeypatch, capsys, events):
+        async def failing_get_tools(*args, **kwargs):
+            raise RuntimeError("connect failed: https://mcp.brightdata.com/sse?token=BD-SECRET")
+
+        monkeypatch.setattr(linkedin_graph, "get_bright_data_tools", failing_get_tools)
+
+        await linkedin_graph.research_loop(loop_state(), {})
+
+        assert "BD-SECRET" not in capsys.readouterr().out
 
     @pytest.mark.asyncio
     async def test_blocks_scraping_linkedin_profile_urls(self, monkeypatch, events, capsys):
@@ -763,6 +785,9 @@ class TestResearchLoop:
         assert tool.calls == []
         assert len(invoker.calls) == 1
         assert "Blocked scraping LinkedIn profile URL: https://www.linkedin.com/in/x" in capsys.readouterr().out
+        node_exit = events.single("node_exit")
+        assert node_exit["node_name"] == "research_loop"
+        assert node_exit["exit_reason"] == "blocked_profile_scrape"
 
     @pytest.mark.asyncio
     async def test_blocks_linkedin_url_passed_via_link_argument(self, monkeypatch):
@@ -852,13 +877,18 @@ class TestResearchLoop:
         assert f"- Tool Calls Used: 1 / {app_config.MAX_SCRAPE_CALLS}" in decision_prompt
         assert tool_output in decision_prompt
 
-        assert events.single("tool_start") == {
+        tool_start = events.single("tool_start")
+        callback_run_id = tool_start.pop("callback_run_id")
+        assert tool_start == {
             "tool_name": SCRAPE_TOOL_NAME,
             "company": "Acme Corp",
             "args_preview": "{'url': 'https://acme.example/team'}",
             "iteration": 1,
         }
         tool_end = events.single("tool_end")
+        # the frontend reducer pairs start/end by callback_run_id
+        assert uuid.UUID(callback_run_id)
+        assert tool_end["callback_run_id"] == callback_run_id
         assert tool_end["tool_name"] == SCRAPE_TOOL_NAME
         assert tool_end["company"] == "Acme Corp"
         assert tool_end["output_chars"] == len(tool_output)
@@ -990,7 +1020,10 @@ class TestResearchLoop:
         assert cmd.goto == "research_loop"
         assert cmd.update["loop_memory"][0]["tool_output_preview"] == "Error: Tool 'missing_tool' not found."
         assert invoker.calls[1]["messages"][0].content.count("Error: Tool 'missing_tool' not found.") == 1
-        assert events.single("tool_error") == {
+        tool_error = events.single("tool_error")
+        # the tool_start that was already emitted is closed under the same id
+        assert tool_error.pop("callback_run_id") == events.single("tool_start")["callback_run_id"]
+        assert tool_error == {
             "tool_name": "missing_tool",
             "error": "Error: Tool 'missing_tool' not found.",
             "company": "Acme Corp",
@@ -1034,11 +1067,12 @@ class TestResearchLoop:
         assert "No tool executed in last step." in decision_prompt
         assert f"- Tool Calls Used: 2 / {app_config.MAX_SCRAPE_CALLS}" in decision_prompt
         assert invoker.calls[1]["model"].schema is ResearchLoopDecision
-        # The no-tool-call shortcut returns without emitting a node_exit event.
-        assert events.payloads("node_exit") == []
+        node_exit = events.single("node_exit")
+        assert node_exit["node_name"] == "research_loop"
+        assert node_exit["exit_reason"] == "no_tool_call"
 
     @pytest.mark.asyncio
-    async def test_no_tool_call_with_needed_decision_loops(self, monkeypatch, events):
+    async def test_no_tool_call_with_needed_decision_counts_the_attempt_and_loops(self, monkeypatch, events):
         install_tools(monkeypatch, [FakeTool(SCRAPE_TOOL_NAME)])
         monkeypatch.setattr(linkedin_graph, "get_chat_model", lambda *args, **kwargs: FakeChatModel())
         invoker = ScriptedInvoker(
@@ -1047,14 +1081,84 @@ class TestResearchLoop:
         )
         monkeypatch.setattr(linkedin_graph, "invoke_model_with_rate_limit_retry", invoker)
 
-        cmd = await linkedin_graph.research_loop(loop_state(), {})
+        cmd = await linkedin_graph.research_loop(loop_state(scrape_calls_used=2), {})
 
         assert cmd.goto == "research_loop"
-        assert cmd.update is None
-        assert events.payloads("node_exit") == []
+        # the attempt is charged against the scrape budget, otherwise the loop could never terminate
+        assert cmd.update == {"scrape_calls_used": 3}
+        assert events.single("node_exit")["exit_reason"] == "no_tool_call"
         decision_prompt = invoker.calls[1]["messages"][0].content
         assert "No tool executed in last step." in decision_prompt
         assert invoker.calls[1]["model"].schema is ResearchLoopDecision
+
+    @pytest.mark.asyncio
+    async def test_repeated_no_tool_call_needed_verdicts_end_at_the_scrape_budget(self, monkeypatch):
+        monkeypatch.setattr(app_config, "MAX_SCRAPE_CALLS", 3)
+        install_tools(monkeypatch, [FakeTool(SCRAPE_TOOL_NAME)])
+        monkeypatch.setattr(linkedin_graph, "get_chat_model", lambda *args, **kwargs: FakeChatModel())
+        responses = []
+        for _ in range(3):
+            responses += [FakeAIMessage(tool_calls=[]), ResearchLoopDecision(status="NEEDED", reasoning="more")]
+        monkeypatch.setattr(linkedin_graph, "invoke_model_with_rate_limit_retry", ScriptedInvoker(*responses))
+
+        state = loop_state()
+        steps = 0
+        while True:
+            cmd = await linkedin_graph.research_loop(state, {})
+            steps += 1
+            assert steps <= 4, "research_loop never terminated"
+            if cmd.goto == "output_node":
+                break
+            state = {**state, **(cmd.update or {})}
+
+        assert steps == 4
+        assert state["scrape_calls_used"] == 3
+
+    @pytest.mark.asyncio
+    async def test_every_model_call_goes_through_a_factory_so_rate_limits_can_switch_models(self, monkeypatch):
+        built = []
+
+        def fake_get_chat_model(deployment_name=None, **kwargs):
+            built.append(deployment_name)
+            return FakeChatModel()
+
+        monkeypatch.setattr(linkedin_graph, "get_chat_model", fake_get_chat_model)
+        install_tools(monkeypatch, [FakeTool(SCRAPE_TOOL_NAME, result="page text")])
+        tool_call = {"name": SCRAPE_TOOL_NAME, "args": {"url": "https://acme.example/team"}}
+        invoker = ScriptedInvoker(
+            FakeAIMessage(tool_calls=[tool_call]),
+            DecisionMakerList(decision_makers=[]),
+            ResearchLoopDecision(status="NEEDED", reasoning="more"),
+            deployment="dep-B",
+        )
+        monkeypatch.setattr(linkedin_graph, "invoke_model_with_rate_limit_retry", invoker)
+
+        await linkedin_graph.research_loop(loop_state(), {})
+
+        assert [call["factory"] is not None for call in invoker.calls] == [True, True, True]
+        assert built == ["dep-B", "dep-B", "dep-B"]
+
+    @pytest.mark.asyncio
+    async def test_no_tool_call_branch_also_uses_factories(self, monkeypatch):
+        built = []
+
+        def fake_get_chat_model(deployment_name=None, **kwargs):
+            built.append(deployment_name)
+            return FakeChatModel()
+
+        monkeypatch.setattr(linkedin_graph, "get_chat_model", fake_get_chat_model)
+        install_tools(monkeypatch, [FakeTool(SCRAPE_TOOL_NAME)])
+        invoker = ScriptedInvoker(
+            FakeAIMessage(tool_calls=[]),
+            ResearchLoopDecision(status="NOT_NEEDED", reasoning="done"),
+            deployment="dep-C",
+        )
+        monkeypatch.setattr(linkedin_graph, "invoke_model_with_rate_limit_retry", invoker)
+
+        await linkedin_graph.research_loop(loop_state(), {})
+
+        assert [call["factory"] is not None for call in invoker.calls] == [True, True]
+        assert built == ["dep-C", "dep-C"]
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1155,6 +1259,14 @@ class TestOutputNode:
         assert (output_dir / "contacts_Acme_Corp_default_session.xlsx").exists() is True
 
     @pytest.mark.asyncio
+    async def test_none_session_id_falls_back_to_the_default_session(self, isolated_var):
+        await linkedin_graph.output_node(output_state(session_id=None), {})
+
+        output_dir = Path(app_config.OUTPUT_DIR)
+        assert (output_dir / "agent_state_default_session.json").exists() is True
+        assert (output_dir / "contacts_Acme_Corp_default_session.xlsx").exists() is True
+
+    @pytest.mark.asyncio
     async def test_json_write_failure_is_swallowed(self, isolated_var, monkeypatch, capsys, events):
         def exploding_dump(*args, **kwargs):
             raise OSError("disk full")
@@ -1198,6 +1310,35 @@ class TestGraphConstruction:
 
         assert recorded == [app_config.LINKEDIN_MEMORY_DB_PATH]
         assert hasattr(compiled, "ainvoke")
+
+    @pytest.mark.asyncio
+    async def test_session_id_survives_the_compiled_graph_and_names_the_output_files(self, isolated_var, monkeypatch):
+        monkeypatch.setattr(app_config, "SERPAPI_API_KEY", None)
+        monkeypatch.setattr(app_config, "MAX_SCRAPE_CALLS", 0)
+
+        async def fake_invoke(model_or_factory, input_data, **kwargs):
+            return SimpleNamespace(query="acme ceo")
+
+        monkeypatch.setattr(linkedin_graph, "invoke_model_with_rate_limit_retry", fake_invoke)
+        graph = linkedin_graph.contact_finder_builder.compile()
+
+        result = await graph.ainvoke(
+            {
+                "company_name": "Acme Corp",
+                "company_linkedin": "",
+                "company_website": "https://acme.example",
+                "location": "India",
+                "session_id": "run-77",
+            },
+            config={"configurable": {"thread_id": "run-77"}},
+        )
+
+        output_dir = Path(app_config.OUTPUT_DIR)
+        state_file = output_dir / "agent_state_run-77.json"
+        assert result["session_id"] == "run-77"
+        assert json.loads(state_file.read_text(encoding="utf-8"))["session_id"] == "run-77"
+        assert [f.name for f in output_dir.glob("contacts_*.xlsx")] == ["contacts_Acme_Corp_run-77.xlsx"]
+        assert not (output_dir / "agent_state_default_session.json").exists()
 
     def test_module_level_builder_and_compiled_graph_exist(self):
         assert isinstance(linkedin_graph.contact_finder_builder, StateGraph)

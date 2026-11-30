@@ -76,3 +76,7 @@ def test_from_runnable_config_ignores_unknown_and_none_keys():
     assert merged.research_model == Configuration().research_model
     assert merged.max_structured_output_retries == 3
     assert merged.research_model_max_tokens == 128
+
+
+def test_from_runnable_config_treats_none_configurable_as_empty():
+    assert Configuration.from_runnable_config({"configurable": None}) == Configuration()

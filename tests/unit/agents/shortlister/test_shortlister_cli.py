@@ -139,11 +139,26 @@ def test_run_prepares_dirs_and_runs_main(monkeypatch, isolated_var):
     def fake_asyncio_run(coro):
         coro.close()  # never awaited on purpose — keep the warning out of the log
         calls.append("asyncio.run")
+        return 0
 
     monkeypatch.setattr(asyncio, "run", fake_asyncio_run)
 
-    cli.run()
+    cli.run()  # exit code 0 raises no SystemExit
     assert calls == ["dirs", "asyncio.run"]
+
+
+def test_run_exits_with_the_exit_code_main_returned(monkeypatch, isolated_var):
+    monkeypatch.setattr(config, "ensure_runtime_dirs", lambda: None)
+
+    async def failing_main():
+        return 1
+
+    monkeypatch.setattr(cli, "main", failing_main)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.run()
+
+    assert excinfo.value.code == 1
 
 
 def test_run_installs_windows_selector_policy_only_on_win32(monkeypatch, isolated_var):
@@ -190,7 +205,7 @@ async def test_main_runs_graph_with_query_and_reports_summary(cli_env, monkeypat
     }
     cli_env["graph"].result = result
 
-    await cli.main()
+    assert await cli.main() == 0
 
     # session id comes from the injected env var, and the graph got the query
     assert FakePipelineLogger.instances[0].session_id == "run-42"
@@ -265,7 +280,7 @@ async def test_main_prompts_for_query_when_no_arguments(cli_env, monkeypatch):
 async def test_main_exits_early_on_empty_input(cli_env, monkeypatch):
     cli_env["argv"]("   ")
 
-    await cli.main()
+    assert await cli.main() == 1
 
     assert cli_env["logger"].types() == ["pipeline_error"]
     assert cli_env["logger"].events[0]["data"] == {"error": "Empty input. Exiting."}
@@ -279,7 +294,7 @@ async def test_main_reports_graph_errors(cli_env, monkeypatch):
     cli_env["argv"]("anything")
     cli_env["graph"].error = RuntimeError("screener exploded")
 
-    await cli.main()
+    assert await cli.main() == 1
 
     types = cli_env["logger"].types()
     assert types == ["pipeline_start", "pipeline_error"]
@@ -322,17 +337,15 @@ async def test_main_handles_missing_verified_companies_key(cli_env):
 
 
 @pytest.mark.asyncio
-async def test_summary_print_breaks_on_incomplete_company_records(cli_env):
-    """Documents current fragility: the summary line formats ticker/website/LinkedIn
-    with ``:<width``, so a company record whose values are ``None`` (rather than
-    missing-but-populated strings) raises TypeError *after* the pipeline succeeded."""
+async def test_summary_prints_na_for_incomplete_company_records(cli_env):
+    """A company record whose ticker/website/LinkedIn are ``None`` must not crash the summary."""
     cli_env["argv"]("query")
-    cli_env["graph"].result = {"verified_companies": [{"name": "No Fields Ltd"}]}
+    cli_env["graph"].result = {"verified_companies": [{"name": "No Fields Ltd"}, {}]}
 
-    await cli.main()
+    assert await cli.main() == 0
 
-    # pipeline_end is emitted before the summary is printed, so the crash adds a
-    # pipeline_error *after* it (the run itself already succeeded and saved its files)
-    assert cli_env["logger"].types() == ["pipeline_start", "pipeline_end", "pipeline_error"]
-    error = cli_env["logger"].events[-1]["data"]
-    assert "unsupported format string passed to NoneType.__format__" in error["error"]
+    assert cli_env["logger"].types() == ["pipeline_start", "pipeline_end"]
+    out = cli_env["out"]()
+    assert "No Fields Ltd" in out
+    assert "LinkedIn: N/A [Unverified" in out
+    assert "(N/A     )" in out

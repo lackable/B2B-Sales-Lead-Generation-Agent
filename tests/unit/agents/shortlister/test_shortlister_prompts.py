@@ -24,35 +24,32 @@ def test_query_formulator_instructions_format():
     assert "TradingView" in rendered
 
 
-# ── supervisor prompt ─────────────────────────────────────────────────────────
+def test_query_formulator_instructions_are_india_only():
+    rendered = prompts.query_formulator_instructions.format(user_input="anything")
 
-
-def test_lead_verifier_supervisor_prompt_format():
-    rendered = prompts.lead_verifier_supervisor_prompt.format(
-        date="2024-01-02",
-        max_concurrent_research_units=5,
-        max_researcher_iterations=9,
-    )
-
-    assert "2024-01-02" in rendered
-    assert "Maximum 5 parallel sub-agents per round." in rendered
-    assert "Maximum 9 iterations." in rendered
-    assert "site:linkedin.com/company" in rendered
-    assert "ConductResearch" in rendered
-    assert "ResearchComplete" in rendered
+    assert "India" in rendered and "INR" in rendered
+    assert '"us"' not in rendered
+    assert '"uk"' not in rendered
+    assert 'market**: Default to "india" unless' not in rendered
 
 
 # ── researcher prompt ─────────────────────────────────────────────────────────
 
 
 def test_verifier_researcher_prompt_format_and_guidance():
-    rendered = prompts.verifier_researcher_prompt.format(mcp_prompt="MCP-TOOLS-PLACEHOLDER")
+    rendered = prompts.verifier_researcher_prompt.format(
+        company_name="COMPANY-NAME",
+        website="COMPANY-WEBSITE",
+        description="COMPANY-DESCRIPTION",
+        mcp_prompt="MCP-TOOLS-PLACEHOLDER",
+    )
 
     assert "MCP-TOOLS-PLACEHOLDER" in rendered
     assert "site:linkedin.com/company" in rendered
-    assert "{company_name}" in rendered
-    assert "{website}" in rendered
-    assert "{description}" in rendered
+    assert "- Company Name: COMPANY-NAME" in rendered
+    assert "- Company Website: COMPANY-WEBSITE" in rendered
+    assert "- Company Description: COMPANY-DESCRIPTION" in rendered
+    assert "{company_name}" not in rendered
     assert "Verified LinkedIn URL:" in rendered
     assert "LinkedIn Confirmed: Yes / No" in rendered
 
@@ -77,32 +74,15 @@ def test_compress_verifier_system_prompt_has_no_placeholders():
     assert "synthesis agent" in system_prompt
 
 
-# ── final report prompt ───────────────────────────────────────────────────────
-
-
-def test_final_verification_report_prompt_format():
-    rendered = prompts.final_verification_report_prompt.format(
-        candidate_companies="CANDIDATE-BLOCK",
-        findings="FINDINGS-BLOCK",
-    )
-
-    assert "CANDIDATE-BLOCK" in rendered
-    assert "FINDINGS-BLOCK" in rendered
-    assert '"companies"' in rendered
-    assert '"linkedin_confirmed"' in rendered
-
-
 # ── every documented prompt constant exists ───────────────────────────────────
 
 
 def test_all_prompt_constants_exist():
     for name in (
         "query_formulator_instructions",
-        "lead_verifier_supervisor_prompt",
         "verifier_researcher_prompt",
         "compress_verifier_human_message",
         "compress_verifier_system_prompt",
-        "final_verification_report_prompt",
     ):
         value = getattr(prompts, name)
         assert isinstance(value, str)

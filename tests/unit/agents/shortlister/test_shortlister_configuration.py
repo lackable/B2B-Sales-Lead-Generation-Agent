@@ -54,3 +54,7 @@ def test_from_runnable_config_empty_config_uses_defaults():
     assert Configuration.from_runnable_config({}).top_n_companies == 10
     assert Configuration.from_runnable_config(None).top_n_companies == 10
     assert Configuration.from_runnable_config({"configurable": {}}).top_n_companies == 10
+
+
+def test_from_runnable_config_treats_none_configurable_as_empty():
+    assert Configuration.from_runnable_config({"configurable": None}).top_n_companies == 10

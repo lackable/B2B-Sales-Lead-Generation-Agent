@@ -3,6 +3,8 @@
 import asyncio
 import os
 import re
+import threading
+import warnings
 
 import pytest
 from langchain_core.messages import HumanMessage
@@ -82,6 +84,15 @@ def test_emit_swallows_logger_errors():
         register_logger(previous)
 
 
+def test_emit_swallows_failures_of_the_event_pipeline(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("event pipeline down")
+
+    monkeypatch.setattr("leadgen.core.telemetry.registry.emit_event", boom)
+
+    _emit("node_enter", {"node_name": "x"})  # must not raise
+
+
 # ── query_formulator ──────────────────────────────────────────────────────────
 
 
@@ -130,7 +141,52 @@ async def test_query_formulator_returns_command_and_emits_event(monkeypatch, cap
         "LOCATION": "India",
         "LIMIT": "25",
     }
-    assert capture_events.of("node_enter")[0]["component"] == "agents.shortlister.graph"
+    # the frontend phase reducer only recognises this component name
+    assert capture_events.of("node_enter")[0]["component"] == "graph.shortlister"
+
+
+@pytest.mark.asyncio
+async def test_query_formulator_forces_the_india_market(monkeypatch, capture_events, capsys):
+    returned = ScreenerQuery(sector="Finance", market="us", location="USA")
+
+    async def fake_invoke(model_or_factory, input_data, *args, **kwargs):
+        return returned
+
+    monkeypatch.setattr(graph, "invoke_model_with_rate_limit_retry", fake_invoke)
+
+    cmd = await query_formulator({"messages": [HumanMessage(content="US banks")]}, {"configurable": {}})
+
+    assert cmd.update["screener_query"].market == "india"
+    summary = capture_events.of("node_exit")[0]["data"]["output_summary"]
+    assert summary["market"] == "india"
+    assert summary["slots"]["MARKET"] == "india"
+    assert "Market:      india" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_query_formulator_model_factory_builds_a_structured_retrying_model(monkeypatch):
+    calls = []
+
+    class _Model:
+        def with_structured_output(self, schema):
+            calls.append(("structured", schema))
+            return self
+
+        def with_retry(self, **kwargs):
+            calls.append(("retry", kwargs))
+            return self
+
+    monkeypatch.setattr(graph, "get_chat_model", lambda deployment=None, **kw: calls.append(("model", deployment)) or _Model())
+
+    async def fake_invoke(model_or_factory, input_data, *args, **kwargs):
+        model_or_factory("dep-9")
+        return ScreenerQuery(sector="Finance")
+
+    monkeypatch.setattr(graph, "invoke_model_with_rate_limit_retry", fake_invoke)
+
+    await query_formulator({"messages": [HumanMessage(content="x")]}, {"configurable": {"max_structured_output_retries": 5}})
+
+    assert calls == [("model", "dep-9"), ("structured", ScreenerQuery), ("retry", {"stop_after_attempt": 5})]
 
 
 @pytest.mark.asyncio
@@ -263,6 +319,23 @@ async def test_enrich_single_company_uses_financedatabase_fallback(monkeypatch):
     assert calls == ["NSE:ACME"]
     assert record["website"] == "https://fallback.example.com"
     assert record["enrichment_source"] == "financedatabase fallback"
+
+
+@pytest.mark.asyncio
+async def test_enrich_single_company_runs_the_financedatabase_lookup_off_the_event_loop(monkeypatch):
+    monkeypatch.setattr(graph.yf, "Ticker", _TickerFactory(info={"longName": "Acme"}))
+    seen = {}
+
+    def fake_fallback(ticker_str):
+        seen["thread"] = threading.get_ident()
+        return "https://fallback.example.com"
+
+    monkeypatch.setattr(graph, "fallback_financedatabase_website", fake_fallback)
+
+    record = await enrich_single_company({"ticker": "NSE:ACME", "name": "Acme"}, asyncio.Semaphore(1))
+
+    assert record["website"] == "https://fallback.example.com"
+    assert seen["thread"] != threading.get_ident()
 
 
 @pytest.mark.asyncio
@@ -417,6 +490,16 @@ async def test_cleaner_drops_invalid_websites_and_emits_dropped(capture_events):
 
 
 @pytest.mark.asyncio
+async def test_cleaner_prints_na_for_a_company_without_a_name(capsys):
+    enriched = [{"name": None, "revenue_ttm": 5, "website": "https://anon.example"}]
+
+    cmd = await cleaner({"enriched_companies": enriched}, {"configurable": {"top_n_companies": 10}})
+
+    assert len(cmd.update["cleaned_companies"]) == 1
+    assert "N/A" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
 async def test_cleaner_sorts_none_revenue_last(capture_events):
     enriched = [
         {"name": "NoRev", "revenue_ttm": None, "website": "https://norev.com"},
@@ -515,6 +598,106 @@ async def test_search_impl_researcher_fallback_extracts_url_and_confirmation(mon
     assert result["linkedin_confirmed"] is True
     assert result["decision_makers"] == []
     assert result["location"] == "India"
+
+
+def _researcher_returning(text):
+    class _Researcher:
+        async def ainvoke(self, state, config):
+            return {"compressed_research": text, "raw_notes": []}
+
+    return _Researcher()
+
+
+async def _no_contacts(**kwargs):
+    return []
+
+
+@pytest.mark.asyncio
+async def test_search_impl_not_found_is_never_confirmed_without_a_url(monkeypatch):
+    monkeypatch.setattr(scraping, "extract_linkedin_from_website_selenium", lambda *args, **kwargs: None)
+    # the researcher prompt's own labels ("Verified LinkedIn URL", "LinkedIn Confirmed: Yes") must not count as proof
+    text = "Verified LinkedIn URL: NOT FOUND\nLinkedIn Confirmed: Yes"
+    monkeypatch.setattr(graph, "researcher_subgraph", _researcher_returning(text))
+    monkeypatch.setattr(graph, "run_linkedin_finder_subgraph", _no_contacts)
+
+    result = await _search_company_linkedin_impl(
+        _base_comp(), {"configurable": {"thread_id": "t7"}}, asyncio.Semaphore(1), "India"
+    )
+
+    assert result["linkedin_verified"] == "NOT FOUND"
+    assert result["linkedin_confirmed"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://in.linkedin.com/company/acme-india",
+        "https://uk.linkedin.com/company/acme",
+        "https://www.linkedin.com/company/acme",
+        "https://linkedin.com/company/acme",
+    ],
+)
+async def test_search_impl_accepts_regional_and_plain_linkedin_company_urls(monkeypatch, url):
+    monkeypatch.setattr(scraping, "extract_linkedin_from_website_selenium", lambda *args, **kwargs: None)
+    monkeypatch.setattr(graph, "researcher_subgraph", _researcher_returning(f"Verified LinkedIn URL: {url}"))
+    monkeypatch.setattr(graph, "run_linkedin_finder_subgraph", _no_contacts)
+
+    result = await _search_company_linkedin_impl(
+        _base_comp(), {"configurable": {"thread_id": "t8"}}, asyncio.Semaphore(1), "India"
+    )
+
+    assert result["linkedin_verified"] == url
+    assert result["linkedin_confirmed"] is True
+
+
+@pytest.mark.asyncio
+async def test_search_impl_a_stated_non_confirmation_keeps_the_url_unconfirmed(monkeypatch):
+    monkeypatch.setattr(scraping, "extract_linkedin_from_website_selenium", lambda *args, **kwargs: None)
+    text = "Verified LinkedIn URL: https://www.linkedin.com/company/acme\nLinkedIn Confirmed: No"
+    monkeypatch.setattr(graph, "researcher_subgraph", _researcher_returning(text))
+    monkeypatch.setattr(graph, "run_linkedin_finder_subgraph", _no_contacts)
+
+    result = await _search_company_linkedin_impl(
+        _base_comp(), {"configurable": {"thread_id": "t9"}}, asyncio.Semaphore(1), "India"
+    )
+
+    assert result["linkedin_verified"] == "https://www.linkedin.com/company/acme"
+    assert result["linkedin_confirmed"] is False
+
+
+@pytest.mark.asyncio
+async def test_search_impl_selenium_failure_falls_back_to_the_researcher(monkeypatch, capsys):
+    def exploding_selenium(*args, **kwargs):
+        raise RuntimeError("chromedriver missing")
+
+    monkeypatch.setattr(scraping, "extract_linkedin_from_website_selenium", exploding_selenium)
+    text = "Verified LinkedIn URL: https://www.linkedin.com/company/acme\nLinkedIn Confirmed: Yes"
+    monkeypatch.setattr(graph, "researcher_subgraph", _researcher_returning(text))
+    monkeypatch.setattr(graph, "run_linkedin_finder_subgraph", _no_contacts)
+
+    result = await _search_company_linkedin_impl(
+        _base_comp(), {"configurable": {"thread_id": "t10"}}, asyncio.Semaphore(1), "India"
+    )
+
+    assert result["linkedin_confirmed"] is True
+    assert "[Selenium Warning]: chromedriver missing" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_search_impl_skips_selenium_when_the_website_is_unusable(monkeypatch):
+    monkeypatch.setattr(
+        scraping, "extract_linkedin_from_website_selenium", lambda *a, **k: pytest.fail("no website, no homepage scan")
+    )
+    monkeypatch.setattr(graph, "researcher_subgraph", _researcher_returning("Verified LinkedIn URL: NOT FOUND"))
+    monkeypatch.setattr(graph, "run_linkedin_finder_subgraph", _no_contacts)
+    comp = {**_base_comp(), "website": "NOT FOUND"}
+
+    result = await _search_company_linkedin_impl(
+        comp, {"configurable": {"thread_id": "t11"}}, asyncio.Semaphore(1), "India"
+    )
+
+    assert result["linkedin_verified"] == "NOT FOUND"
 
 
 @pytest.mark.asyncio
@@ -697,6 +880,19 @@ async def test_linkedin_verifier_returns_verified_companies(monkeypatch, capture
 
 
 @pytest.mark.asyncio
+async def test_linkedin_verifier_summary_survives_a_company_without_a_name(monkeypatch, capsys):
+    async def fake_search(comp, config, sem, target_location):
+        return {**comp, "linkedin_verified": None, "linkedin_confirmed": False, "decision_makers": []}
+
+    monkeypatch.setattr(graph, "search_company_linkedin", fake_search)
+
+    cmd = await linkedin_verifier({"cleaned_companies": [{"name": None}]}, {"configurable": {}})
+
+    assert cmd.goto == "excel_exporter_node"
+    assert "N/A" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
 async def test_linkedin_verifier_defaults_location_to_india(monkeypatch):
     seen_locations = []
 
@@ -749,6 +945,37 @@ async def test_excel_exporter_node_returns_end_with_report_filename(monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_excel_exporter_node_fails_when_the_report_could_not_be_saved(monkeypatch, capture_events):
+    monkeypatch.setattr(graph, "save_all", lambda *args, **kwargs: {"error": "disk full"})
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        await excel_exporter_node({"verified_companies": [{"name": "Acme"}]}, {"configurable": {}})
+
+    node_exit = [e for e in capture_events.of("node_exit") if e["data"]["node_name"] == "excel_exporter_node"][0]
+    assert node_exit["data"]["error"] == "disk full"
+    assert capture_events.of("progress")[-1]["data"].get("progress_pct") != 100
+
+
+@pytest.mark.asyncio
+async def test_excel_exporter_node_serialises_the_query_without_pydantic_deprecations(monkeypatch):
+    saved = {}
+
+    def fake_save_all(verified_companies, screener_query=None, session_id="session"):
+        saved["screener_query"] = screener_query
+        return {"excel": "", "json": ""}
+
+    monkeypatch.setattr(graph, "save_all", fake_save_all)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        await excel_exporter_node(
+            {"verified_companies": [], "screener_query": ScreenerQuery(sector="Finance")}, {"configurable": {}}
+        )
+
+    assert saved["screener_query"]["sector"] == "Finance"
+
+
+@pytest.mark.asyncio
 async def test_excel_exporter_node_without_screener_query(monkeypatch, capture_events):
     saved = {}
 
@@ -784,6 +1011,15 @@ def test_build_graph_compiles_with_memory_checkpointer():
         "linkedin_verifier",
         "excel_exporter_node",
     } <= node_names
+
+
+def test_build_graph_defaults_to_the_shared_checkpointer(monkeypatch):
+    saver = MemorySaver()
+    monkeypatch.setattr(graph, "get_checkpointer", lambda: saver)
+
+    compiled = build_graph()
+
+    assert compiled.checkpointer is saver
 
 
 def test_shortlister_builder_and_agent_exist():

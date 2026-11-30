@@ -1,18 +1,18 @@
 """Hermetic unit tests for the Shortlister verification subgraph (verifier.py)."""
 
+import uuid
+
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langgraph.graph import END
 
 from leadgen.agents.shortlister import verifier
 from leadgen.agents.shortlister.verifier import (
+    _emit,
     _extract_company_name_from_research_state,
     compress_verifier_research,
     execute_tool_safely,
     verifier_researcher,
     verifier_researcher_tools,
-    verifier_supervisor,
-    verifier_supervisor_tools,
 )
 from leadgen.core.telemetry.registry import get_logger, register_logger
 
@@ -52,14 +52,33 @@ class _FakeTool:
         return self._result
 
 
-class _FakeResearcherSubgraph:
-    """Stand-in for the research subgraph so these unit tests never hit the network."""
+def _events(capture, event_type):
+    return [event["data"] for event in capture.events if event["event_type"] == event_type]
 
-    async def ainvoke(self, state, config):
-        return {
-            "compressed_research": "Verified LinkedIn URL: https://www.linkedin.com/company/acme",
-            "raw_notes": ["note"],
-        }
+
+# ── _emit ─────────────────────────────────────────────────────────────────────
+
+
+def test_emit_swallows_logger_errors():
+    class _BoomLogger:
+        def event(self, *args, **kwargs):
+            raise RuntimeError("logger exploded")
+
+    previous = get_logger()
+    register_logger(_BoomLogger())
+    try:
+        _emit("tool_start", {"tool_name": "x"})  # must not raise
+    finally:
+        register_logger(previous)
+
+
+def test_emit_swallows_failures_of_the_event_pipeline(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("event pipeline down")
+
+    monkeypatch.setattr("leadgen.core.telemetry.registry.emit_event", boom)
+
+    _emit("tool_start", {"tool_name": "x"})  # must not raise
 
 
 # ── _extract_company_name_from_research_state ─────────────────────────────────
@@ -97,6 +116,17 @@ async def test_execute_tool_safely_non_connection_error_returns_error_string():
 
     assert result == "Error executing tool: bad arguments"
     assert len(tool.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_safely_error_text_never_carries_the_mcp_token(capture_events):
+    tool = _FakeTool("search", error=ValueError("400 Bad Request for url 'https://mcp.example.com/mcp?token=BD-SECRET'"))
+
+    result = await execute_tool_safely(tool, {}, {"configurable": {}})
+
+    assert "BD-SECRET" not in result
+    assert capture_events.events, "expected tool events to be emitted"
+    assert "BD-SECRET" not in str(capture_events.events)
 
 
 @pytest.mark.asyncio
@@ -151,6 +181,90 @@ async def test_execute_tool_safely_exhausted_retries_returns_error(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_execute_tool_safely_pairs_tool_start_and_tool_end_by_callback_run_id(capture_events):
+    tool = _FakeTool("search", result="TOOL-RESULT")
+
+    await execute_tool_safely(tool, {}, {"configurable": {}}, company_name="Acme")
+
+    start = _events(capture_events, "tool_start")[0]
+    end = _events(capture_events, "tool_end")[0]
+    assert uuid.UUID(start["callback_run_id"])
+    assert end["callback_run_id"] == start["callback_run_id"]
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_safely_tool_error_carries_the_same_callback_run_id(capture_events):
+    tool = _FakeTool("search", error=ValueError("bad arguments"))
+
+    await execute_tool_safely(tool, {}, {"configurable": {}}, company_name="Acme")
+
+    start = _events(capture_events, "tool_start")[0]
+    error = _events(capture_events, "tool_error")[0]
+    assert error["callback_run_id"] == start["callback_run_id"]
+    assert _events(capture_events, "tool_end") == []
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_safely_reconnected_tool_end_keeps_the_callback_run_id(monkeypatch, capture_events):
+    from leadgen.core.clients import bright_data
+
+    async def fake_reset():
+        return None
+
+    async def fake_get_search_only_tools(*args, **kwargs):
+        return [_FakeTool("search", result="FRESH-RESULT")]
+
+    monkeypatch.setattr(bright_data, "reset_bright_data_tools", fake_reset)
+    monkeypatch.setattr(bright_data, "get_search_only_tools", fake_get_search_only_tools)
+
+    await execute_tool_safely(
+        _FakeTool("search", error=ConnectionError("connection reset")), {}, {"configurable": {}}, company_name="Acme"
+    )
+
+    start = _events(capture_events, "tool_start")[0]
+    end = _events(capture_events, "tool_end")[0]
+    assert end["reconnected"] is True
+    assert end["callback_run_id"] == start["callback_run_id"]
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_safely_reconnect_failure_is_reported_and_retried(monkeypatch, capture_events):
+    from leadgen.core.clients import bright_data
+
+    async def fake_reset():
+        return None
+
+    async def failing_get_search_only_tools(*args, **kwargs):
+        raise RuntimeError("MCP still down")
+
+    monkeypatch.setattr(bright_data, "reset_bright_data_tools", fake_reset)
+    monkeypatch.setattr(bright_data, "get_search_only_tools", failing_get_search_only_tools)
+    tool = _FakeTool("search", error=ConnectionError("connection reset"))
+
+    result = await execute_tool_safely(tool, {}, {"configurable": {}}, max_retries=2)
+
+    assert result == "Error executing tool: connection reset"
+    assert len(tool.calls) == 2
+    mcp_errors = [data["error"] for data in _events(capture_events, "mcp_error")]
+    assert "MCP still down" in mcp_errors
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_retries", [0, -1])
+async def test_execute_tool_safely_without_attempts_returns_the_error_string_shape(capture_events, max_retries):
+    tool = _FakeTool("search", result="never reached")
+
+    result = await execute_tool_safely(tool, {}, {"configurable": {}}, max_retries=max_retries)
+
+    assert isinstance(result, str)
+    assert result.startswith("Error executing tool: ")
+    assert tool.calls == []
+    # the tool_start that was emitted is closed, not left dangling
+    start = _events(capture_events, "tool_start")[0]
+    assert _events(capture_events, "tool_error")[0]["callback_run_id"] == start["callback_run_id"]
+
+
+@pytest.mark.asyncio
 async def test_execute_tool_safely_tool_without_name_is_handled():
     class _NoNameTool:
         async def ainvoke(self, args, config):
@@ -189,6 +303,86 @@ async def test_verifier_researcher_appends_response_and_increments(monkeypatch):
     assert cmd.update["tool_call_iterations"] == 3
     assert captured["messages"][0].type == "system"
     assert captured["messages"][-1].content == "hi"
+
+
+@pytest.mark.asyncio
+async def test_verifier_researcher_fills_every_prompt_placeholder(monkeypatch):
+    class _SearchTool:
+        name = "search_engine"
+        description = "Search the web and return result snippets."
+
+    async def fake_search_tools(*args, **kwargs):
+        return [_SearchTool()]
+
+    monkeypatch.setattr(verifier, "get_search_only_tools", fake_search_tools)
+    captured = {}
+
+    async def fake_invoke(model_or_factory, input_data, *args, **kwargs):
+        captured["messages"] = input_data
+        return AIMessage(content="r")
+
+    monkeypatch.setattr(verifier, "invoke_model_with_rate_limit_retry", fake_invoke)
+    state = {
+        "researcher_messages": [HumanMessage(content="hi")],
+        "research_topic": (
+            "Search Official LinkedIn for Candidate Company (1 Company Per Run):\n"
+            "- Company Name: Acme Corp\n"
+            "- Official Website: https://acme.example\n"
+            "- Company Description: We make anvils.\n\n"
+            "Instructions: do it"
+        ),
+    }
+
+    await verifier_researcher(state, {"configurable": {"verifier_model": "my-secret-model-name"}})
+
+    prompt = captured["messages"][0].content
+    assert "- Company Name: Acme Corp" in prompt
+    assert "- Company Website: https://acme.example" in prompt
+    assert "- Company Description: We make anvils." in prompt
+    # the tools section lists the tools, not the model name
+    assert "search_engine: Search the web and return result snippets." in prompt
+    assert "think_tool" in prompt
+    assert "my-secret-model-name" not in prompt
+    assert "{company_name}" not in prompt and "{website}" not in prompt and "{description}" not in prompt
+    assert "{mcp_prompt}" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_verifier_researcher_model_factory_binds_tools_for_the_given_deployment(monkeypatch):
+    async def fake_search_tools(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(verifier, "get_search_only_tools", fake_search_tools)
+    built = []
+
+    class _Model:
+        def bind_tools(self, tools):
+            built.append(("bind_tools", [t.name for t in tools]))
+            return self
+
+        def with_retry(self, **kwargs):
+            built.append(("with_retry", kwargs))
+            return self
+
+    def fake_get_chat_model(deployment_name=None, **kwargs):
+        built.append(("get_chat_model", deployment_name))
+        return _Model()
+
+    monkeypatch.setattr(verifier, "get_chat_model", fake_get_chat_model)
+
+    async def fake_invoke(model_or_factory, input_data, *args, **kwargs):
+        model_or_factory("dep-Z")
+        return AIMessage(content="r")
+
+    monkeypatch.setattr(verifier, "invoke_model_with_rate_limit_retry", fake_invoke)
+
+    await verifier_researcher({"researcher_messages": []}, {"configurable": {"max_structured_output_retries": 4}})
+
+    assert built == [
+        ("get_chat_model", "dep-Z"),
+        ("bind_tools", ["think_tool"]),
+        ("with_retry", {"stop_after_attempt": 4}),
+    ]
 
 
 # ── verifier_researcher_tools ─────────────────────────────────────────────────
@@ -230,6 +424,28 @@ async def test_verifier_researcher_tools_handles_all_tool_call_ids(monkeypatch):
 
     expected_ids = {"call_think_res_1", "call_unk_res_1"}
     assert returned_ids == expected_ids, f"Expected {expected_ids}, got {returned_ids}"
+
+
+@pytest.mark.asyncio
+async def test_verifier_researcher_tools_runs_search_tools_and_loops_back(monkeypatch):
+    search = _FakeTool("web_search", result="SNIPPETS")
+
+    async def fake_search_tools(*args, **kwargs):
+        return [search]
+
+    monkeypatch.setattr(verifier, "get_search_only_tools", fake_search_tools)
+    ai_msg = AIMessage(content="", tool_calls=[{"name": "web_search", "args": {"q": "acme"}, "id": "s1"}])
+    state = {
+        "researcher_messages": [ai_msg],
+        "tool_call_iterations": 0,
+        "research_topic": "Company Name: Acme Corp",
+    }
+
+    cmd = await verifier_researcher_tools(state, {"configurable": {"max_react_tool_calls": 10}})
+
+    assert cmd.goto == "verifier_researcher"
+    assert search.calls == [{"q": "acme"}]
+    assert cmd.update["researcher_messages"][0].content == "SNIPPETS"
 
 
 @pytest.mark.asyncio
@@ -340,199 +556,3 @@ async def test_compress_verifier_research_model_error_returns_error_string(monke
 
     assert result["compressed_research"] == "Error synthesizing research: llm down"
     assert result["raw_notes"] == []
-
-
-# ── verifier_supervisor ───────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_verifier_supervisor_appends_response_and_increments(monkeypatch):
-    response = AIMessage(
-        content="supervisor",
-        tool_calls=[{"name": "ResearchComplete", "args": {}, "id": "c1"}],
-    )
-
-    async def fake_invoke(model_or_factory, messages, *args, **kwargs):
-        return response
-
-    monkeypatch.setattr(verifier, "invoke_model_with_rate_limit_retry", fake_invoke)
-
-    state = {"supervisor_messages": [HumanMessage(content="go")], "research_iterations": 4}
-
-    cmd = await verifier_supervisor(state, {"configurable": {}})
-
-    assert cmd.goto == "verifier_supervisor_tools"
-    assert cmd.update["supervisor_messages"] == [response]
-    assert cmd.update["research_iterations"] == 5
-
-
-@pytest.mark.asyncio
-async def test_verifier_supervisor_reraises_after_emitting_pipeline_error(monkeypatch, capture_events):
-    async def fake_invoke(model_or_factory, messages, *args, **kwargs):
-        raise RuntimeError("supervisor boom")
-
-    monkeypatch.setattr(verifier, "invoke_model_with_rate_limit_retry", fake_invoke)
-
-    with pytest.raises(RuntimeError, match="supervisor boom"):
-        await verifier_supervisor({"supervisor_messages": []}, {"configurable": {}})
-
-    errors = [event for event in capture_events.events if event["event_type"] == "pipeline_error"]
-    assert len(errors) == 1
-    assert errors[0]["data"]["node"] == "verifier_supervisor"
-    assert errors[0]["data"]["error"] == "supervisor boom"
-
-
-# ── verifier_supervisor_tools ─────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_verifier_supervisor_tools_handles_all_tool_call_ids(monkeypatch):
-    monkeypatch.setattr(verifier, "researcher_subgraph", _FakeResearcherSubgraph())
-    ai_msg = AIMessage(
-        content="",
-        tool_calls=[
-            {"name": "think_tool", "args": {"reflection": "thinking..."}, "id": "call_OuKup888RdNyetddwJ4gWvMk"},
-            {
-                "name": "ConductResearch",
-                "args": {
-                    "company_name": "TCS",
-                    "website": "https://tcs.com",
-                    "description": "IT services",
-                    "research_topic": "verify TCS",
-                },
-                "id": "call_conduct_1",
-            },
-            {"name": "ResearchComplete", "args": {}, "id": "call_complete_1"},
-        ]
-    )
-
-    state = {
-        "supervisor_messages": [ai_msg],
-        "research_iterations": 0,
-        "research_brief": "test brief"
-    }
-
-    config = {
-        "configurable": {
-            "max_verifier_iterations": 3,
-            "max_concurrent_research_units": 1
-        }
-    }
-
-    cmd = await verifier_supervisor_tools(state, config)
-
-    supervisor_msgs = cmd.update.get("supervisor_messages", [])
-    returned_ids = {msg.tool_call_id for msg in supervisor_msgs if isinstance(msg, ToolMessage)}
-
-    expected_ids = {"call_OuKup888RdNyetddwJ4gWvMk", "call_conduct_1", "call_complete_1"}
-    assert returned_ids == expected_ids, f"Expected {expected_ids}, got {returned_ids}"
-
-
-@pytest.mark.asyncio
-async def test_verifier_supervisor_tools_warns_when_no_tool_calls_and_no_research():
-    ai_msg = AIMessage(content="we should think", tool_calls=[])
-
-    cmd = await verifier_supervisor_tools({"supervisor_messages": [ai_msg], "research_iterations": 0}, {"configurable": {}})
-
-    assert cmd.goto == "verifier_supervisor"
-    msgs = cmd.update["supervisor_messages"]
-    assert len(msgs) == 1
-    assert isinstance(msgs[0], HumanMessage)
-    assert "ConductResearch" in msgs[0].content
-
-
-@pytest.mark.asyncio
-async def test_verifier_supervisor_tools_defers_beyond_concurrency_limit(monkeypatch):
-    monkeypatch.setattr(verifier, "researcher_subgraph", _FakeResearcherSubgraph())
-    ai_msg = AIMessage(
-        content="",
-        tool_calls=[
-            {
-                "name": "ConductResearch",
-                "args": {"company_name": "A", "website": "a.com", "description": "d", "research_topic": "t"},
-                "id": "c1",
-            },
-            {
-                "name": "ConductResearch",
-                "args": {"company_name": "B", "website": "b.com", "description": "d", "research_topic": "t"},
-                "id": "c2",
-            },
-        ],
-    )
-    state = {"supervisor_messages": [ai_msg], "research_iterations": 0}
-
-    cmd = await verifier_supervisor_tools(
-        state, {"configurable": {"max_concurrent_research_units": 1, "max_verifier_iterations": 15}}
-    )
-
-    assert cmd.goto == "verifier_supervisor"
-    by_id = {msg.tool_call_id: msg for msg in cmd.update["supervisor_messages"] if isinstance(msg, ToolMessage)}
-    assert by_id["c1"].content.startswith("Verified LinkedIn URL:")
-    assert by_id["c2"].content == "[Notice: Concurrency limit reached for this round. Task deferred.]"
-
-
-@pytest.mark.asyncio
-async def test_verifier_supervisor_tools_research_complete_ends_and_collects_notes(monkeypatch):
-    class _FakeResearcher:
-        async def ainvoke(self, state, config):
-            return {"compressed_research": "FINDINGS", "raw_notes": ["note-one", "note-two"]}
-
-    monkeypatch.setattr(verifier, "researcher_subgraph", _FakeResearcher())
-    ai_msg = AIMessage(
-        content="",
-        tool_calls=[
-            {
-                "name": "ConductResearch",
-                "args": {"company_name": "Acme", "website": "acme.com", "description": "d", "research_topic": "t"},
-                "id": "cr1",
-            },
-            {"name": "ResearchComplete", "args": {}, "id": "rc1"},
-        ],
-    )
-    state = {"supervisor_messages": [ai_msg], "research_iterations": 1, "research_brief": "brief"}
-
-    cmd = await verifier_supervisor_tools(state, {"configurable": {}})
-
-    assert cmd.goto == END
-    assert cmd.update["notes"] == ["FINDINGS"]
-    assert cmd.update["raw_notes"] == ["note-one\nnote-two"]
-    assert cmd.update["research_brief"] == "brief"
-    by_id = {msg.tool_call_id: msg for msg in cmd.update["supervisor_messages"] if isinstance(msg, ToolMessage)}
-    assert by_id["cr1"].content == "FINDINGS"
-    assert by_id["rc1"].content == "Research marked complete."
-
-
-@pytest.mark.asyncio
-async def test_verifier_supervisor_tools_think_tool_branch():
-    ai_msg = AIMessage(content="", tool_calls=[{"name": "think_tool", "args": {"reflection": "plan A"}, "id": "tt1"}])
-    state = {"supervisor_messages": [ai_msg], "research_iterations": 0}
-
-    cmd = await verifier_supervisor_tools(state, {"configurable": {}})
-
-    assert cmd.goto == "verifier_supervisor"
-    msgs = [msg for msg in cmd.update["supervisor_messages"] if isinstance(msg, ToolMessage)]
-    assert msgs[0].content == "Reflection recorded: plan A"
-    assert msgs[0].tool_call_id == "tt1"
-
-
-@pytest.mark.asyncio
-async def test_verifier_supervisor_tools_exceeded_iterations_ends():
-    ai_msg = AIMessage(content="", tool_calls=[{"name": "think_tool", "args": {"reflection": "x"}, "id": "t1"}])
-    state = {"supervisor_messages": [ai_msg], "research_iterations": 6}
-
-    cmd = await verifier_supervisor_tools(state, {"configurable": {"max_verifier_iterations": 5}})
-
-    assert cmd.goto == END
-
-
-@pytest.mark.asyncio
-async def test_verifier_supervisor_tools_unknown_tool_content(monkeypatch):
-    ai_msg = AIMessage(content="", tool_calls=[{"name": "weird_tool", "args": {}, "id": "w1"}])
-    state = {"supervisor_messages": [ai_msg], "research_iterations": 0}
-
-    cmd = await verifier_supervisor_tools(state, {"configurable": {}})
-
-    assert cmd.goto == "verifier_supervisor"
-    by_id = {msg.tool_call_id: msg for msg in cmd.update["supervisor_messages"] if isinstance(msg, ToolMessage)}
-    assert by_id["w1"].content == "Executed tool weird_tool"
-    assert by_id["w1"].name == "weird_tool"

@@ -7,6 +7,7 @@ class AgentInputState(TypedDict):
     company_linkedin: str
     company_website: str
     location: str
+    session_id: str
 
 class AgentState(TypedDict):
     # Input fields
