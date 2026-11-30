@@ -19,20 +19,11 @@ from datetime import datetime, timezone
 from itertools import count
 from typing import Optional
 
-from leadgen.core.telemetry.redact import redact, scrub_secrets
+from leadgen.core.telemetry.redact import redact
 
 SCHEMA_VERSION = "1.1"
 _event_sequence = count(1)
 _event_sequence_lock = threading.Lock()
-
-
-def _scrub_strings(value):
-    """Mask credential query parameters in every string inside *value* (dicts and lists included)."""
-    if isinstance(value, dict):
-        return {k: _scrub_strings(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_scrub_strings(item) for item in value]
-    return scrub_secrets(value)
 
 
 def _build_envelope(record: logging.LogRecord) -> dict:
@@ -77,7 +68,7 @@ def _build_envelope(record: logging.LogRecord) -> dict:
         "parent_execution_id": getattr(record, "parent_execution_id", None),
         "company": getattr(record, "company", None),
         "branch": getattr(record, "branch", None),
-        "data": _scrub_strings(redact(raw_data)),
+        "data": redact(raw_data),
     }
     record._structured_envelope = envelope
     return envelope
@@ -93,7 +84,6 @@ class StructuredFileHandler(logging.FileHandler):
 
     The file is never rotated: the visualizer broker tails it by byte offset, so a
     rollover would silently break the live view. Every run gets its own file.
-    The file is opened on the first event and the stream is kept open afterwards.
     """
 
     def __init__(self, log_file: str):
@@ -146,17 +136,14 @@ class CentralLogHandler(logging.Handler):
         except Exception:
             self.handleError(record)
 
-    def flush(self) -> None:
-        """Send whatever is still buffered (also called when logging shuts down)."""
-        self._flush()
-
     def _flush_loop(self) -> None:
         while True:
             self._wake.wait(self._flush_interval)
             self._wake.clear()
-            self._flush()
+            self.flush()
 
-    def _flush(self) -> None:
+    def flush(self) -> None:
+        """Send whatever is still buffered (also called when logging shuts down)."""
         if not self._url:
             return
         with self._lock:

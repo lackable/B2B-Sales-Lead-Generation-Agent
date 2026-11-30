@@ -29,9 +29,6 @@ def _hunter_error_detail(reply: Any) -> Optional[str]:
         if isinstance(first, dict):
             first = first.get("details") or first.get("id") or first
         return scrub_secrets(str(first))
-    status = reply.get("status_code")
-    if isinstance(status, int) and not 200 <= status < 300:
-        return f"Hunter returned HTTP {status}"
     return None
 
 
@@ -112,8 +109,7 @@ async def hunter_smart_enrich(req: HunterSmartEnrichRequest):
         if count is None:
             print(f"[SMART-ENRICH] ❔ {company_label} — email count unavailable, skipping", flush=True)
             # The "" (no website) group mixes several companies: name each one.
-            for name in dict.fromkeys(dm.company_name or domain or "Unknown" for dm in dms):
-                unchecked_companies.append(name)
+            unchecked_companies.extend(dict.fromkeys(dm.company_name or domain or "Unknown" for dm in dms))
             continue
         if count == 0:
             print(f"[SMART-ENRICH] ⛔ {company_label} — email count=0, skipping", flush=True)

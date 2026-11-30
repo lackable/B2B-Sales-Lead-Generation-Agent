@@ -17,16 +17,16 @@ from typing import Any
 
 _SENSITIVE_KEY_RE = re.compile(r"api[_-]?key|apikey|token(?!s)|secret", re.IGNORECASE)
 
-_SECRET_QUERY_RE = re.compile(r"((?:api[_-]?key|apikey|access_token|token|secret)=)[^&\s'\"]+", re.IGNORECASE)
+_SECRET_QUERY_RE = re.compile(r"((?:api[_-]?key|token|secret)=)[^&\s'\"]+", re.IGNORECASE)
 
 
 def redact(data: Any) -> Any:
-    """Return a deep copy of *data* with sensitive values replaced by '***'."""
+    """Return a deep copy of *data* with sensitive values replaced by '***' and URL secrets scrubbed from strings."""
     if isinstance(data, dict):
         return {k: ("***" if _SENSITIVE_KEY_RE.search(str(k)) else redact(v)) for k, v in data.items()}
     if isinstance(data, list):
         return [redact(item) for item in data]
-    return data
+    return scrub_secrets(data)
 
 
 def scrub_secrets(text: Any) -> Any:

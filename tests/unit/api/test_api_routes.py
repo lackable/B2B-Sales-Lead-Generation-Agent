@@ -684,7 +684,6 @@ class TestHunterRoutes:
             ({"errors": [{"id": "authentication_failed", "code": 401, "details": "Invalid API key"}]}, "Invalid API key"),
             ({"errors": [{"id": "too_many_requests", "code": 429}]}, "too_many_requests"),
             ({"errors": "plain text failure"}, "plain text failure"),
-            ({"status_code": 503, "raw_response": "<html>down</html>"}, "Hunter returned HTTP 503"),
         ],
     )
     async def test_find_email_turns_hunter_errors_into_502_never_401(self, monkeypatch, hunter_reply, expected_detail):

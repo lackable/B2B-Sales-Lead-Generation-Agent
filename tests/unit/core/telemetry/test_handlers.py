@@ -234,7 +234,7 @@ def test_central_log_handler_is_noop_without_url(monkeypatch):
     assert handler._url is None
     handler.emit(_make_record(event_type="evt"))
     assert handler._buffer == []
-    handler._flush()
+    handler.flush()
     assert handler._buffer == []
 
 
@@ -313,7 +313,7 @@ def test_central_log_handler_posts_a_batch_once_the_batch_size_is_reached(centra
     assert central_posts.posts == []
     assert handler._wake.is_set()
 
-    handler._flush()
+    handler.flush()
 
     [(url, method, body, timeout)] = central_posts.posts
     assert (url, method, timeout) == ("http://central.test/ingest", "POST", 5)
