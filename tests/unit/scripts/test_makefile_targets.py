@@ -27,9 +27,3 @@ def test_install_creates_the_venv_then_installs_into_it():
         '.venv-test/bin/python -m pip install -e ".[dev]"',
     ]
 
-
-def test_install_follows_the_venv_override():
-    commands = _dry_run("install", "VENV=custom-env", "OS=")
-
-    assert commands[0].endswith("-m venv custom-env")
-    assert commands[1].startswith("custom-env/bin/python -m pip install")

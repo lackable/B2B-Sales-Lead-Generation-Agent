@@ -1,33 +1,9 @@
 import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
-import { createInitialTelemetryState, reduceStructuredEvent } from '../hooks/useAgentTelemetry';
+import { createInitialTelemetryState } from '../hooks/useAgentTelemetry';
+import { event, reduce } from '../test/fakes';
 import AgentRunVisualizer, { AgentRunVisualizerDemo } from './AgentRunVisualizer';
-
-let sequence = 0;
-
-function event(eventType, { company = null, branch = null, executionId = null, data = {}, runId = 'run-1', ...rest } = {}) {
-  sequence += 1;
-  return {
-    event_id: `e-${sequence}`,
-    sequence,
-    timestamp: `2026-08-05T00:00:${String(sequence % 60).padStart(2, '0')}Z`,
-    run_id: runId,
-    parent_run_id: null,
-    agent: 'shortlister',
-    component: 'graph.shortlister',
-    event_type: eventType,
-    company,
-    branch,
-    execution_id: executionId,
-    data,
-    ...rest,
-  };
-}
-
-function reduce(events) {
-  return events.reduce(reduceStructuredEvent, createInitialTelemetryState());
-}
 
 const rootEvents = (company, executionId) => [
   event('subagent_start', { company, branch: 'company_research', executionId, data: { company, branch: 'company_research', execution_id: executionId } }),

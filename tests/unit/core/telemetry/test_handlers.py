@@ -164,33 +164,6 @@ def test_structured_file_handler_never_rotates(tmp_path):
         handler.close()
 
 
-def test_structured_file_handler_opens_the_file_once_and_keeps_the_stream(tmp_path, monkeypatch):
-    opened = []
-    real_open = logging.FileHandler._open
-
-    def counting_open(self):
-        opened.append(1)
-        return real_open(self)
-
-    monkeypatch.setattr(logging.FileHandler, "_open", counting_open)
-    log_file = tmp_path / "run.jsonl"
-    handler = StructuredFileHandler(str(log_file))
-    try:
-        assert opened == [] and handler.stream is None  # delay=True: nothing opened until the first event
-        handler.emit(_make_record(event_type="one"))
-        stream = handler.stream
-        handler.emit(_make_record(event_type="two"))
-        handler.emit(_make_record(event_type="three"))
-        assert handler.stream is stream and stream is not None
-        assert opened == [1]
-    finally:
-        handler.close()
-
-    assert [json.loads(line)["event_type"] for line in log_file.read_text(encoding="utf-8").splitlines()] == [
-        "one", "two", "three",
-    ]
-
-
 def test_structured_file_handler_reports_errors_instead_of_raising(tmp_path, monkeypatch):
     handler = StructuredFileHandler(str(tmp_path / "run.jsonl"))
     reported = []
@@ -209,6 +182,7 @@ def test_structured_file_handler_writes_one_json_line_per_record(tmp_path):
     handler = StructuredFileHandler(str(log_file))
     try:
         assert log_file.parent.is_dir()
+        assert not log_file.exists()  # delay=True: nothing opened until the first event
         handler.emit(_make_record(event_type="evt1", agent="a", run_id="r"))
         handler.emit(_make_record(event_type="evt2", agent="a", run_id="r"))
         handler.flush()

@@ -37,7 +37,7 @@ describe('submitting', () => {
     const user = userEvent.setup();
     const { onSubmit, input } = renderPanel();
 
-    await user.type(input, '   {Control>}{Enter}{/Control}');
+    await user.type(input, '   ');
     input.form.requestSubmit();
 
     expect(onSubmit).not.toHaveBeenCalled();

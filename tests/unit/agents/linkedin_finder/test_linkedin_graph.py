@@ -645,7 +645,6 @@ class TestExecuteToolSafely:
 
         result = await linkedin_graph.execute_tool_safely(tool, {}, {}, max_retries=max_retries)
 
-        assert isinstance(result, str)
         assert result.startswith("Error executing tool: ")
         assert tool.calls == []
 

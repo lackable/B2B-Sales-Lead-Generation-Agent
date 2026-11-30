@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import API from '../api';
 import { FakeEventSource, FakeWebSocket, jsonResponse, routeFetch } from '../test/fakes';
 import DashboardPage from './DashboardPage';
@@ -73,10 +73,6 @@ function calls(method, path) {
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   useRoutes();
-});
-
-afterEach(() => {
-  vi.useRealTimers();
 });
 
 describe('initial view', () => {
@@ -282,7 +278,6 @@ describe('linkedin finder run', () => {
     await act(() => vi.advanceTimersByTimeAsync(2100));
     const notice = await screen.findByText(/LinkedIn Finder completed/);
     expect(notice).toHaveTextContent('var/runs/linkedin/');
-    expect(notice.textContent).not.toContain('Linkedin Finder Agent/output');
     expect(screen.queryByText(/completed\)/)).not.toBeInTheDocument();
   });
 

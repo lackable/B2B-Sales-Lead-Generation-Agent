@@ -31,8 +31,10 @@ describe('pipeline progress', () => {
   test('marks idle steps as neither active nor done', () => {
     renderHeader();
 
-    expect(step('Shortlister')).not.toHaveClass('step--active', 'step--done');
-    expect(step('LinkedIn Finder')).not.toHaveClass('step--active', 'step--done');
+    expect(step('Shortlister')).not.toHaveClass('step--active');
+    expect(step('Shortlister')).not.toHaveClass('step--done');
+    expect(step('LinkedIn Finder')).not.toHaveClass('step--active');
+    expect(step('LinkedIn Finder')).not.toHaveClass('step--done');
   });
 
   test('highlights the running step and the finished step', () => {

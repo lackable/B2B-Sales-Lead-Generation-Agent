@@ -12,7 +12,7 @@
 
 - Type: pitfall
 - Finding: `core/telemetry/callbacks.py` calls `tiktoken.get_encoding(...)`, which fetches the encoding file over the network when the cache is empty, so tests that reached it were not hermetic and fail without network. Tests now stub it (`tests/unit/core/telemetry/test_callbacks.py`).
-- Evidence: 19e9293. Offline proof: run the suite with an empty `TIKTOKEN_CACHE_DIR` under `unshare -n` (no network) — 926 passed, 1 failed (the db timestamp test).
+- Evidence: 19e9293. Offline proof: run the suite with an empty `TIKTOKEN_CACHE_DIR` under `unshare -n` (no network) — 928 passed, 1 failed (the db timestamp test).
 - Implication: Keep tiktoken stubbed in tests; re-run offline this way after touching telemetry or `llm.py`.
 - Related: `src/leadgen/core/telemetry/callbacks.py`, `tests/unit/core/telemetry/test_callbacks.py`
 

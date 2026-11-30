@@ -263,7 +263,6 @@ async def test_execute_tool_safely_without_attempts_returns_the_error_string_sha
 
     result = await execute_tool_safely(tool, {}, {"configurable": {}}, max_retries=max_retries)
 
-    assert isinstance(result, str)
     assert result.startswith("Error executing tool: ")
     assert tool.calls == []
     # the tool_start that was emitted is closed, not left dangling

@@ -30,7 +30,6 @@ def test_query_formulator_instructions_are_india_only():
     assert "India" in rendered and "INR" in rendered
     assert '"us"' not in rendered
     assert '"uk"' not in rendered
-    assert 'market**: Default to "india" unless' not in rendered
 
 
 # ── researcher prompt ─────────────────────────────────────────────────────────

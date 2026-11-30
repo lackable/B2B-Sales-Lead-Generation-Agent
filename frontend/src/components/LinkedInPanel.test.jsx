@@ -155,8 +155,6 @@ describe('report downloads', () => {
     expect(fetchMock.calls.length).toBeGreaterThanOrEqual(2);
   });
 
-  // Backend filename shapes: contacts_<safe>_<session>.xlsx (CLI),
-  // contacts_<session>-<safe>.xlsx (in-process subgraph), legacy ..._default_session.xlsx.
   describe('matches a company to its own report only', () => {
     function rowFor(name) {
       return screen.getByText(name).closest('tr');
@@ -190,7 +188,7 @@ describe('report downloads', () => {
 
     test('in-process subgraph names strip spaces and punctuation and cut at 15 characters', async () => {
       mockReports(
-        'contacts_Tata_Motors_session-1-TataMotors.xlsx',
+        'contacts_session-1-TataMotors.xlsx',
         'contacts_session-1-Verylongcompany.xlsx',
       );
       renderPanel({

@@ -1,32 +1,9 @@
 import { describe, expect, test } from 'vitest';
+import { event, reduce } from '../test/fakes';
 import {
   createInitialTelemetryState,
-  reduceStructuredEvent,
   telemetryReducer,
 } from './useAgentTelemetry.js';
-
-let sequence = 0;
-
-function event(eventType, { company = null, branch = null, executionId = null, data = {}, runId = 'run-1', ...rest } = {}) {
-  sequence += 1;
-  return {
-    event_id: `ev-${sequence}`,
-    sequence,
-    timestamp: `2026-08-05T00:00:${String(sequence % 60).padStart(2, '0')}Z`,
-    run_id: runId,
-    parent_run_id: null,
-    agent: 'shortlister',
-    component: 'graph.shortlister',
-    event_type: eventType,
-    company,
-    branch,
-    execution_id: executionId,
-    data,
-    ...rest,
-  };
-}
-
-const reduce = (events, state = createInitialTelemetryState()) => events.reduce(reduceStructuredEvent, state);
 
 const lane = (company, executionId = `${company}-root`) => ({
   company, branch: 'company_research', executionId,

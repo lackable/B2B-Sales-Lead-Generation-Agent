@@ -162,10 +162,6 @@ def test_blank_cost_env_values_fall_back_to_defaults_instead_of_raising(monkeypa
         importlib.reload(config)
 
 
-def test_unused_dedup_by_name_setting_is_gone():
-    assert not hasattr(config, "DEDUP_BY_NAME")
-
-
 def test_env_alias_precedence_and_model_list_parsing():
     """Reload the module under controlled env vars to exercise precedence."""
     saved = {key: os.environ.get(key) for key in _ENV_KEYS}

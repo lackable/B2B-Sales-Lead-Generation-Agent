@@ -72,10 +72,10 @@ Request flow: React dashboard → FastAPI (REST + SSE + the `/ws/visualizer` Web
 - The dev pair (`localhost:5173` → `localhost:8000`) is same-site, so `SameSite=Lax` cookies work without TLS; `CORS_ALLOWED_ORIGINS` must list the dashboard origin for CSRF-protected writes.
 
 ## Verification Commands
-- Tests: `.venv\Scripts\python.exe -m pytest -q` (926 passed + 1 known failure, `tests/unit/db/test_db_repositories.py::test_create_assigns_an_id_and_defaults`; run offline with an empty `TIKTOKEN_CACHE_DIR` under `unshare -n` to prove hermeticity)
+- Tests: `.venv\Scripts\python.exe -m pytest -q` (928 passed + 1 known failure, `tests/unit/db/test_db_repositories.py::test_create_assigns_an_id_and_defaults`; run offline with an empty `TIKTOKEN_CACHE_DIR` under `unshare -n` to prove hermeticity)
 - Lint: `.venv\Scripts\python.exe -m ruff check .`
 - Import sanity: `.venv\Scripts\python.exe -m compileall -q src scripts tests`
-- Frontend: `cd frontend && npm run lint && npm test && npm run build` (`npm test` = `vitest run`: 22 files / 307 tests; oxlint reports 3 pre-existing warnings). CI runs the same in its `frontend` job
+- Frontend: `cd frontend && npm run lint && npm test && npm run build` (`npm test` = `vitest run`: 22 files / 312 tests; oxlint reports 3 pre-existing warnings). CI runs the same in its `frontend` job
 - API smoke: start uvicorn, then GET `/health` (200) and `/shortlister/status` (401 without a session, 200 with one)
 - CLI smoke: `python -m leadgen.agents.shortlister --help`, `python -m leadgen.agents.linkedin_finder --help`, `python -m leadgen.auth list-users` (all exit 0)
 

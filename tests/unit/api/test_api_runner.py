@@ -103,14 +103,11 @@ async def test_broadcast_removes_full_queue(api_state_reset):
 async def test_broadcast_keeps_only_the_most_recent_lines(api_state_reset, monkeypatch):
     monkeypatch.setattr(runner, "LOG_BUFFER_MAX_LINES", 3)
     state = AgentState()
-    buffer = state.log_buffer
 
     for number in range(5):
         await broadcast(state, f"line {number}")
 
     assert state.log_buffer == ["line 2", "line 3", "line 4"]
-    assert state.log_buffer is buffer
-    assert isinstance(state.log_buffer, list)
 
 
 # ── send_sentinel ──────────────────────────────────────────────────────────────

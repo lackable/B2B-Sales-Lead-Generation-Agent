@@ -4,6 +4,8 @@
  * "server" side: emit SSE events, deliver socket messages, drop the connection.
  */
 
+import { createInitialTelemetryState, reduceStructuredEvent } from '../hooks/useAgentTelemetry';
+
 export class FakeEventSource {
   static CONNECTING = 0;
   static OPEN = 1;
@@ -133,3 +135,27 @@ export function routeFetch(routes) {
   impl.calls = calls;
   return impl;
 }
+
+let eventSequence = 0;
+
+/** A structured telemetry event with a monotonically increasing sequence. */
+export function event(eventType, { company = null, branch = null, executionId = null, data = {}, runId = 'run-1', ...rest } = {}) {
+  eventSequence += 1;
+  return {
+    event_id: `ev-${eventSequence}`,
+    sequence: eventSequence,
+    timestamp: `2026-08-05T00:00:${String(eventSequence % 60).padStart(2, '0')}Z`,
+    run_id: runId,
+    parent_run_id: null,
+    agent: 'shortlister',
+    component: 'graph.shortlister',
+    event_type: eventType,
+    company,
+    branch,
+    execution_id: executionId,
+    data,
+    ...rest,
+  };
+}
+
+export const reduce = (events, state = createInitialTelemetryState()) => events.reduce(reduceStructuredEvent, state);

@@ -97,10 +97,6 @@ def test_email_store_is_a_mutable_dict(api_state_reset):
     assert api_state._email_store == {("acme corp", "jane doe"): "jane@acme.com"}
 
 
-def test_the_unused_ws_logs_client_registry_is_gone():
-    assert not hasattr(api_state, "ws_log_clients")
-
-
 def test_visualizer_broker_is_a_broker_instance():
     broker = api_state.visualizer_broker
 

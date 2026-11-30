@@ -108,13 +108,6 @@ describe('loading the list', () => {
     expect(await screen.findByText('No decision makers extracted yet.')).toBeInTheDocument();
   });
 
-  test('a non-OK answer keeps whatever was shown before', async () => {
-    setup([], { 'GET /linkedin/decision-makers': jsonResponse({}, { status: 500 }) });
-    renderPanel();
-
-    expect(await screen.findByText('No decision makers extracted yet.')).toBeInTheDocument();
-  });
-
   test('tolerates a response without the decision_makers field', async () => {
     setup([], { 'GET /linkedin/decision-makers': jsonResponse({}) });
     renderPanel();

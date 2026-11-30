@@ -532,18 +532,6 @@ def test_get_all_decision_makers_cross_references_linkedin_outputs(isolated_var,
     assert dms[0]["id"] == "dm-1"
 
 
-def _write_contacts_file(name, rows):
-    config.LINKEDIN_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    wb = Workbook()
-    ws = wb.active
-    ws.append(FLAT_DM_HEADERS)
-    for row in rows:
-        ws.append(row)
-    path = config.LINKEDIN_OUTPUT_DIR / name
-    wb.save(path)
-    return path
-
-
 def test_contacts_files_add_new_people_only_for_companies_in_the_current_run(isolated_var, api_state_reset):
     path = config.SHORTLISTER_OUTPUT_DIR / "report_consolidated_run.xlsx"
     _write_consolidated_flat(path, [
@@ -551,14 +539,14 @@ def test_contacts_files_add_new_people_only_for_companies_in_the_current_run(iso
     ])
     shortlister_state.last_excel = str(path)
     shortlister_state.companies = [{"company_name": "Beta Ltd"}]
-    _write_contacts_file("contacts_Acme_Ltd_session-1.xlsx", [
+    _write_consolidated_flat(config.LINKEDIN_OUTPUT_DIR / "contacts_Acme_Ltd_session-1.xlsx", [
         ["Acme Ltd", "https://acmecorp.com", "", "Mumbai", "CTO", "Sam New", "https://linkedin.com/in/sam"],
     ])
-    _write_contacts_file("contacts_Beta_Ltd_session-1.xlsx", [
+    _write_consolidated_flat(config.LINKEDIN_OUTPUT_DIR / "contacts_Beta_Ltd_session-1.xlsx", [
         ["beta ltd", "https://beta.example.com", "https://linkedin.com/company/beta", "Delhi",
          "CFO", "Bea Fin", "https://linkedin.com/in/bea"],
     ])
-    _write_contacts_file("contacts_Unrelated_Old_Co_session-0.xlsx", [
+    _write_consolidated_flat(config.LINKEDIN_OUTPUT_DIR / "contacts_Unrelated_Old_Co_session-0.xlsx", [
         ["Unrelated Old Co", "https://old.example.com", "", "Pune", "CEO", "Olga Old", "https://linkedin.com/in/olga"],
     ])
 
@@ -588,11 +576,11 @@ def test_contacts_files_use_only_the_newest_file_of_each_company(isolated_var, a
     path = config.SHORTLISTER_OUTPUT_DIR / "report_consolidated_run.xlsx"
     _write_consolidated_flat(path, [["Acme Ltd", "https://acmecorp.com", "", "Mumbai", "CEO", "Jane Doe", ""]])
     shortlister_state.last_excel = str(path)
-    old = _write_contacts_file("contacts_Acme_Ltd_session-20260101-000000.xlsx", [
+    old = _write_consolidated_flat(config.LINKEDIN_OUTPUT_DIR / "contacts_Acme_Ltd_session-20260101-000000.xlsx", [
         ["Acme Ltd", "", "", "Mumbai", "COO", "Olly Older", "https://linkedin.com/in/olly"],
     ])
     os.utime(old, (1_000_000, 1_000_000))
-    _write_contacts_file("contacts_Acme_Ltd_session-20261130-000000.xlsx", [
+    _write_consolidated_flat(config.LINKEDIN_OUTPUT_DIR / "contacts_Acme_Ltd_session-20261130-000000.xlsx", [
         ["Acme Ltd", "", "", "Mumbai", "CTO", "Nina Newer", "https://linkedin.com/in/nina"],
     ])
 
@@ -603,11 +591,11 @@ def test_contacts_files_of_other_companies_are_not_even_opened(isolated_var, api
     path = config.SHORTLISTER_OUTPUT_DIR / "report_consolidated_run.xlsx"
     _write_consolidated_flat(path, [["Acme Ltd", "https://acmecorp.com", "", "Mumbai", "CEO", "Jane Doe", ""]])
     shortlister_state.last_excel = str(path)
-    _write_contacts_file("contacts_Acme_Ltd_session-1.xlsx", [["Acme Ltd", "", "", "", "CTO", "Sam New", ""]])
+    _write_consolidated_flat(config.LINKEDIN_OUTPUT_DIR / "contacts_Acme_Ltd_session-1.xlsx", [["Acme Ltd", "", "", "", "CTO", "Sam New", ""]])
     # Subgraph run for a one-word company: the session id already ends with the name.
     shortlister_state.companies = [{"company_name": "Zen"}]
-    _write_contacts_file("contacts_session-2-Zen.xlsx", [["Zen", "", "", "", "CFO", "Sub Graph", ""]])
-    _write_contacts_file("contacts_Zeta_Corp_session-1.xlsx", [["Zeta Corp", "", "", "", "CEO", "Zed", ""]])
+    _write_consolidated_flat(config.LINKEDIN_OUTPUT_DIR / "contacts_session-2-Zen.xlsx", [["Zen", "", "", "", "CFO", "Sub Graph", ""]])
+    _write_consolidated_flat(config.LINKEDIN_OUTPUT_DIR / "contacts_Zeta_Corp_session-1.xlsx", [["Zeta Corp", "", "", "", "CEO", "Zed", ""]])
     opened = []
     real_load = parsers.openpyxl.load_workbook
     monkeypatch.setattr(parsers.openpyxl, "load_workbook", lambda p, **kw: opened.append(Path(p).name) or real_load(p, **kw))
@@ -620,7 +608,7 @@ def test_contacts_files_skip_blank_and_placeholder_names(isolated_var, api_state
     path = config.SHORTLISTER_OUTPUT_DIR / "report_consolidated_run.xlsx"
     _write_consolidated_flat(path, [["Acme Ltd", "https://acmecorp.com", "", "Mumbai", "CEO", "Jane Doe", ""]])
     shortlister_state.last_excel = str(path)
-    _write_contacts_file("contacts_Acme_Ltd_session-1.xlsx", [
+    _write_consolidated_flat(config.LINKEDIN_OUTPUT_DIR / "contacts_Acme_Ltd_session-1.xlsx", [
         ["Acme Ltd", "", "", "Mumbai", "CTO", "", ""],
         ["Acme Ltd", "", "", "Mumbai", "CTO", "—", ""],
     ])
@@ -634,7 +622,7 @@ def test_contacts_files_that_are_temp_or_corrupt_are_ignored(isolated_var, api_s
     shortlister_state.last_excel = str(path)
     config.LINKEDIN_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     (config.LINKEDIN_OUTPUT_DIR / "contacts_Acme_Ltd_session-2.xlsx").write_bytes(b"not a workbook")
-    _write_contacts_file("~$contacts_lock.xlsx", [
+    _write_consolidated_flat(config.LINKEDIN_OUTPUT_DIR / "~$contacts_lock.xlsx", [
         ["Acme Ltd", "", "", "Mumbai", "CTO", "Lock Owner", ""],
     ])
 
