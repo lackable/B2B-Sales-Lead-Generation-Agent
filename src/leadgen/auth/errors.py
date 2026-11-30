@@ -29,10 +29,6 @@ class InvalidRecoveryCode(AuthError):
     status_code = 400
 
 
-class AccountLocked(AuthError):
-    status_code = 403
-
-
 class AccountDisabled(AuthError):
     status_code = 403
 

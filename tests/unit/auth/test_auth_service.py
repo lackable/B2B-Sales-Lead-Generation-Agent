@@ -9,7 +9,6 @@ from leadgen import config
 from leadgen.auth import passwords, recovery, tokens
 from leadgen.auth.errors import (
     AccountDisabled,
-    AccountLocked,
     InvalidCredentials,
     InvalidRecoveryCode,
     NotFound,
@@ -183,16 +182,18 @@ def test_account_locks_after_the_configured_number_of_failures(service, monkeypa
         with pytest.raises(InvalidCredentials):
             service.login(USERNAME, "definitely-not-it", CTX)
 
-    with pytest.raises(AccountLocked) as locked:
+    # The lock is recorded, but the caller only sees the generic message (no account enumeration).
+    with pytest.raises(InvalidCredentials) as locked:
         service.login(USERNAME, "definitely-not-it", CTX)
 
-    assert "locked" in locked.value.message
+    assert locked.value.message == "Invalid username or password."
     assert _user(service).locked_until is not None
     assert [event.event_type for event in _events(service, "account_locked")] == ["account_locked"]
 
-    # Even the right password is refused while the lock is active.
-    with pytest.raises(AccountLocked):
+    # Even the right password is refused while the lock is active, with the same generic message.
+    with pytest.raises(InvalidCredentials) as still_locked:
         service.login(USERNAME, PASSWORD, CTX)
+    assert still_locked.value.message == "Invalid username or password."
 
 
 def test_lockout_expires_and_the_counter_starts_fresh(service):
@@ -333,7 +334,7 @@ def test_change_password_requires_the_current_password(service):
     grant = _setup(service)
     authenticated = service.authenticate(grant.token)
 
-    with pytest.raises(InvalidCredentials):
+    with pytest.raises(ValidationFailed):
         service.change_password(authenticated, "not-the-password", NEW_PASSWORD, CTX)
 
 
@@ -437,7 +438,7 @@ def test_regenerate_recovery_code_requires_the_password(service):
     _setup(service)
     user = _user(service)
 
-    with pytest.raises(InvalidCredentials):
+    with pytest.raises(ValidationFailed):
         service.regenerate_recovery_code(user, "wrong-password", CTX)
 
     issued = service.regenerate_recovery_code(user, PASSWORD, CTX)

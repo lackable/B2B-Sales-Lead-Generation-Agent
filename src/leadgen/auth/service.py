@@ -18,7 +18,6 @@ from leadgen import config
 from leadgen.auth import passwords, rate_limit, recovery, tokens
 from leadgen.auth.errors import (
     AccountDisabled,
-    AccountLocked,
     InvalidCredentials,
     InvalidRecoveryCode,
     NotFound,
@@ -168,12 +167,14 @@ class AuthService:
             raise InvalidCredentials(INVALID_CREDENTIALS_MESSAGE)
 
         now = utcnow()
+        # A locked account gets the same answer (and hashing cost) as a wrong password, so the
+        # response does not reveal that the account exists or is locked.
         if user.locked_until is not None and user.locked_until > now:
-            raise AccountLocked(self._lockout_message(user, now))
+            passwords.dummy_verify()
+            raise InvalidCredentials(INVALID_CREDENTIALS_MESSAGE)
 
         if not passwords.verify_password(password, user.password_hash):
-            if self._register_failed_login(user, ctx):
-                raise AccountLocked(self._lockout_message(user, utcnow()))
+            self._register_failed_login(user, ctx)
             raise InvalidCredentials(INVALID_CREDENTIALS_MESSAGE)
 
         if not user.is_active:
@@ -242,7 +243,7 @@ class AuthService:
         """
         user = authenticated.user
         if not passwords.verify_password(current_password, user.password_hash):
-            raise InvalidCredentials("The current password is incorrect.")
+            raise ValidationFailed("The current password is incorrect.")
         passwords.validate_password(new_password, username=user.username)
         if passwords.verify_password(new_password, user.password_hash):
             raise ValidationFailed("The new password must be different from the current one.")
@@ -318,7 +319,7 @@ class AuthService:
     def regenerate_recovery_code(self, user: User, password: str, ctx: RequestContext) -> str:
         """Issue a new recovery code after confirming the account password."""
         if not passwords.verify_password(password, user.password_hash):
-            raise InvalidCredentials("The password is incorrect.")
+            raise ValidationFailed("The password is incorrect.")
 
         code = self._rotate_recovery_code(user)
         repo.events.record(
@@ -511,11 +512,6 @@ class AuthService:
     @staticmethod
     def _hash_recovery_code(code: str) -> str:
         return passwords.hash_password(recovery.normalize_recovery_code(code))
-
-    @staticmethod
-    def _lockout_message(user: User, now: datetime) -> str:
-        minutes = max(1, int(((user.locked_until or now) - now).total_seconds() // 60) + 1)
-        return f"Account locked after too many failed attempts. Try again in {minutes} minute(s)."
 
     @staticmethod
     def _context_fields(ctx: RequestContext) -> Dict[str, Optional[str]]:
