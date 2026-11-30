@@ -27,8 +27,6 @@ _PLACEHOLDERS = {"", "NOT FOUND", "N/A", "NONE", "NAN", "NOT AVAILABLE", "—"}
 _LINKEDIN_PROFILE = re.compile(r"linkedin\.com/in/([^/?#\s]+)", re.IGNORECASE)
 
 
-# ── normalisers ───────────────────────────────────────────────────────────────
-
 def normalize_domain(url: Optional[str]) -> Optional[str]:
     """Bare host of a URL or domain; only a leading "www." is removed (www.wipro.com -> wipro.com).
 
@@ -73,8 +71,6 @@ def _number(value: Any) -> Optional[float]:
         return None
     return value
 
-
-# ── upserts ───────────────────────────────────────────────────────────────────
 
 def _upsert_company(db: Session, *, domain: str, name: str, **optional: Optional[str]) -> int:
     """Insert or update a company by domain. Optional facts only replace a value when given."""
@@ -191,7 +187,7 @@ def record_email(
 ) -> int:
     """Save a Hunter email on the matching contact(s); returns how many rows changed."""
     normalized = normalize_linkedin_url(linkedin_url)
-    if not normalized or not email:
+    if not normalized:
         return 0
     stmt = (
         update(Contact)
@@ -202,10 +198,8 @@ def record_email(
     company_domain = _usable_domain(domain)
     if company_domain:
         stmt = stmt.where(Contact.company_id.in_(select(Company.id).where(Company.domain == company_domain)))
-    return int(db.execute(stmt).rowcount or 0)
+    return db.execute(stmt).rowcount
 
-
-# ── export ────────────────────────────────────────────────────────────────────
 
 def export_rows(
     db: Session, run_id: str

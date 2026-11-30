@@ -8,7 +8,6 @@ import pytest
 
 from leadgen import config
 from leadgen.agents.linkedin_finder import cli
-from leadgen.db import repositories as repo
 from leadgen.db.models import Company, Contact
 from leadgen.db.repositories.runs import SAVE_FAILED_EXIT_CODE
 from leadgen.db.session import session_scope
@@ -55,16 +54,6 @@ class FakeGraph:
         if self.error is not None:
             raise self.error
         return self.result
-
-
-def _make_run(run_id):
-    """A user plus a run row in the (already migrated) temp database."""
-    with session_scope() as db:
-        user = repo.users.create(
-            db, username="alice", username_normalized="alice", password_hash="h", recovery_code_hash="r"
-        )
-        repo.runs.create(db, run_id=run_id, user_id=user.id, query="query")
-        return user.id
 
 
 @pytest.fixture
@@ -161,9 +150,8 @@ def test_run_installs_windows_selector_policy_only_on_win32(monkeypatch, isolate
 # ── main(): flag-driven run ────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_main_saves_contacts_under_the_pipeline_run(cli_env, monkeypatch, auth_db):
-    monkeypatch.setenv("PIPELINE_RUN_ID", "session-shortlister-1")
-    owner_id = _make_run("session-shortlister-1")
+async def test_main_saves_contacts_under_the_pipeline_run(cli_env, monkeypatch, db_run):
+    monkeypatch.setenv("PIPELINE_RUN_ID", db_run.run_id)
     cli_env["argv"](
         "--company_name", "Acme Ltd", "--company_website", "https://www.acme.example", "--location", "India"
     )
@@ -177,13 +165,13 @@ async def test_main_saves_contacts_under_the_pipeline_run(cli_env, monkeypatch, 
     await cli.main()
 
     # the run id is only used for the database: this process keeps its own session id
-    assert FakePipelineLogger.instances[0].session_id != "session-shortlister-1"
+    assert FakePipelineLogger.instances[0].session_id != db_run.run_id
     with session_scope() as db:
         company = db.query(Company).one()
         # --location is the search country, not where the company is, so it is not saved
         assert (company.domain, company.location) == ("acme.example", None)
         contact = db.query(Contact).one()
-        assert (contact.name, contact.updated_by) == ("Asha Rao", owner_id)
+        assert (contact.name, contact.updated_by) == ("Asha Rao", db_run.user_id)
 
 
 @pytest.mark.asyncio

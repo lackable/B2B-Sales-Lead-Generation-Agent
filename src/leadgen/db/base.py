@@ -36,7 +36,7 @@ class Base(DeclarativeBase):
 
 def _same_as_created_at(context) -> datetime:
     """On insert ``updated_at`` equals ``created_at`` (two ``utcnow()`` calls would differ)."""
-    return context.get_current_parameters().get("created_at") or utcnow()
+    return context.get_current_parameters()["created_at"]
 
 
 class TimestampMixin:

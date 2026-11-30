@@ -468,8 +468,8 @@ class AuthService:
         )
         return SessionGrant(user=user, token=token, expires_at=expires_at)
 
-    def _register_failed_login(self, user: User, ctx: RequestContext) -> bool:
-        """Count a failed attempt; returns True when this attempt locked the account."""
+    def _register_failed_login(self, user: User, ctx: RequestContext) -> None:
+        """Count a failed attempt, locking the account at the configured limit."""
         now = utcnow()
         if user.locked_until is not None and user.locked_until <= now:
             # The previous lockout expired — start a fresh window.
@@ -502,7 +502,6 @@ class AuthService:
         # Rate limiting is checked after the counters are durable, so a 429 does
         # not lose the failed-attempt bookkeeping.
         rate_limit.check_login_failure(user.username_normalized)
-        return locked_now
 
     def _rotate_recovery_code(self, user: User) -> str:
         code = recovery.generate_recovery_code()

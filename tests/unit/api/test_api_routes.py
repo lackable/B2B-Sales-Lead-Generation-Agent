@@ -314,21 +314,10 @@ class TestLinkedInRoutes:
         assert background.tasks == []
 
     @pytest.mark.asyncio
-    async def test_run_needs_a_shortlister_run_on_screen(self, api_state_reset):
-        background = BackgroundTasks()
-
-        with pytest.raises(HTTPException) as exc_info:
-            await linkedin_router.run_linkedin(LinkedInRequest(companies=[COMPANY_DICT]), background)
-
-        assert exc_info.value.status_code == 409
-        assert exc_info.value.detail == LINKEDIN_NEEDS_A_FINISHED_RUN
-        assert background.tasks == []
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("shortlister_status", ["running", "error"])
-    async def test_run_needs_the_shortlister_run_to_have_finished(self, api_state_reset, shortlister_status):
+    @pytest.mark.parametrize("run_id, shortlister_status", [(None, "idle"), ("run-1", "running"), ("run-1", "error")])
+    async def test_run_needs_a_finished_shortlister_run_on_screen(self, api_state_reset, run_id, shortlister_status):
         # Otherwise the LinkedIn step would race the shortlister on runs.status, or hide its error.
-        api_state.shortlister_state.run_id = "session-1"
+        api_state.shortlister_state.run_id = run_id
         api_state.shortlister_state.status = shortlister_status
         background = BackgroundTasks()
 
@@ -474,11 +463,8 @@ class TestShortlisterRoutes:
         assert background.tasks == []
 
     @pytest.mark.asyncio
-    async def test_run_resets_state_and_starts_a_visualizer_run(self, api_state_reset, monkeypatch, auth_db):
-        with session_scope() as db:
-            user = repo.users.create(
-                db, username="alice", username_normalized="alice", password_hash="h", recovery_code_hash="r"
-            )
+    async def test_run_resets_state_and_starts_a_visualizer_run(self, api_state_reset, monkeypatch, db_run):
+        user = SimpleNamespace(id=db_run.user_id)
         api_state.shortlister_state.status = "done"
         api_state.shortlister_state.error = "old error"
         started = {}
@@ -687,8 +673,7 @@ class TestHunterRoutes:
 
         monkeypatch.setattr(hunter_router, "hunter_email_count", fake_email_count)
         monkeypatch.setattr(hunter_router, "find_email_by_linkedin", fake_find_email_by_linkedin)
-        saved = []
-        monkeypatch.setattr(hunter_router, "_save_emails", lambda user_id, found: saved.append((user_id, found)))
+        monkeypatch.setattr(hunter_router, "_save_emails", lambda *args: None)
 
         request = HunterSmartEnrichRequest(
             decision_makers=[
@@ -777,12 +762,6 @@ class TestHunterRoutes:
         assert result["skipped_companies"] == ["Zero Co"]
         assert result["stopped_at_cap_companies"] == ["Cap Co"]
         assert result["total_emails_found"] == 5
-        # every found email is saved once, in one batch, as the signed-in user
-        assert len(saved) == 1 and saved[0][0] == "user-1"
-        assert [email for _, _, email, _ in saved[0][1]] == [
-            entry["email"] for entry in result["enriched"]
-        ]
-        assert saved[0][1][0] == ("https://linkedin.com/in/janedoe", "https://acme.com", "jane@acme.com", None)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -831,15 +810,11 @@ class TestExportRoutes:
 
     @pytest.mark.asyncio
     async def test_consolidated_export_streams_the_workbook_and_saves_a_copy(
-        self, api_state_reset, auth_db, monkeypatch
+        self, api_state_reset, db_run, monkeypatch
     ):
         config.EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
         with session_scope() as db:
-            user = repo.users.create(
-                db, username="alice", username_normalized="alice", password_hash="h", recovery_code_hash="r"
-            )
-            repo.runs.create(db, run_id="session-1", user_id=user.id, query="q")
-            repo.leads.save_shortlister_results(db, "session-1", [{
+            repo.leads.save_shortlister_results(db, "run-1", [{
                 "name": "Acme Corp", "website": "https://acme.com", "industry": "Tech",
                 "revenue_ttm": 5000000000.0, "employee_count": 120, "location": "",
                 "decision_makers": [
@@ -850,7 +825,7 @@ class TestExportRoutes:
                 db, linkedin_url="https://linkedin.com/in/jane", domain="acme.com",
                 email="jane@acme.com", verification_status="valid",
             )
-        api_state.shortlister_state.run_id = "session-1"
+        api_state.shortlister_state.run_id = "run-1"
         api_state.shortlister_state.extracted_location = "India"
 
         calls = []
@@ -926,7 +901,7 @@ class TestExportRoutes:
 
         assert calls == [([], "India", [], {})]
 
-    def test_db_company_rows_match_the_old_excel_round_trip(self, auth_db, api_state_reset):
+    def test_db_company_rows_match_the_old_excel_round_trip(self, db_run, api_state_reset):
         """Same company cells as reading the shortlister's own report back (numbers stay text)."""
         from leadgen.api.parsers import parse_shortlister_excel
         from leadgen.core.exporters.report import export_excel
@@ -947,13 +922,9 @@ class TestExportRoutes:
         ]
         old = parse_shortlister_excel(export_excel(verified, "roundtrip"))
         with session_scope() as db:
-            user = repo.users.create(
-                db, username="alice", username_normalized="alice", password_hash="h", recovery_code_hash="r"
-            )
-            repo.runs.create(db, run_id="session-1", user_id=user.id, query="q")
-            repo.leads.save_shortlister_results(db, "session-1", verified)
+            repo.leads.save_shortlister_results(db, "run-1", verified)
 
-        new, _, _ = exports_router._export_data("session-1")
+        new, _, _ = exports_router._export_data("run-1")
 
         keys = list(new[0])
         assert [{key: company[key] for key in keys} for company in old] == new

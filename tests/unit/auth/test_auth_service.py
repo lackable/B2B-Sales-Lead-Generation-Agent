@@ -18,7 +18,7 @@ from leadgen.auth.errors import (
 )
 from leadgen.auth.service import AuthService, RequestContext, normalize_username, validate_username
 from leadgen.db import repositories as repo
-from leadgen.db.base import utcnow
+from leadgen.db.base import set_actor, utcnow
 from leadgen.db.models import ROLE_ADMIN, ROLE_USER, AuthEvent, AuthSession
 from leadgen.db.session import get_session_factory
 
@@ -598,7 +598,7 @@ def test_validate_username_trims_and_rejects():
 def test_login_records_the_user_as_updated_by_only_after_the_password_matched(service):
     admin = _setup(service).user
     other = service.create_user(username="bob", ctx=CTX).user
-    service.db.info.clear()
+    set_actor(service.db, None)
 
     with pytest.raises(InvalidCredentials):
         service.login("bob", "wrong-password-123", CTX)
@@ -613,7 +613,7 @@ def test_login_records_the_user_as_updated_by_only_after_the_password_matched(se
 
 def test_reset_password_records_the_user_as_updated_by(service):
     result = _setup(service)
-    service.db.info.clear()
+    set_actor(service.db, None)
 
     service.reset_password(USERNAME, result.recovery_code, NEW_PASSWORD, CTX)
 

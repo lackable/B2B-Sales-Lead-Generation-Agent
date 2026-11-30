@@ -174,10 +174,6 @@ async def save_run_status(run_id: str, status: str, error: Optional[str]) -> Non
         print(f"[ERROR] Could not save status '{status}' for run {run_id}: {exc}", flush=True)
 
 
-def _exit_error(rc: int) -> str:
-    return SAVE_FAILED_MESSAGE if rc == SAVE_FAILED_EXIT_CODE else f"Process exited with code {rc}"
-
-
 # ── Shortlister Background Task ────────────────────────────────────────────────
 
 async def run_shortlister_bg(query: str, run_id: str) -> None:
@@ -204,7 +200,7 @@ async def run_shortlister_bg(query: str, run_id: str) -> None:
 
         state.status = "done" if rc == 0 else "error"
         if rc != 0:
-            state.error = _exit_error(rc)
+            state.error = SAVE_FAILED_MESSAGE if rc == SAVE_FAILED_EXIT_CODE else f"Process exited with code {rc}"
 
     except Exception as exc:
         state.status = "error"

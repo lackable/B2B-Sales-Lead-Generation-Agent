@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from leadgen.db import repositories as repo
-from leadgen.db.base import set_actor, utcnow
+from leadgen.db.base import current_actor, set_actor, utcnow
 from leadgen.db.models import Company, Contact, Run, RunResult
 
 
@@ -103,7 +103,7 @@ def test_run_lifecycle(db_session, run):
 
 def test_act_as_run_owner_sets_the_actor_and_rejects_unknown_runs(db_session, run):
     repo.runs.act_as_owner(db_session, "session-1")
-    assert db_session.info["actor_id"] == run.user_id
+    assert current_actor(db_session) == run.user_id
 
     with pytest.raises(LookupError):
         repo.runs.act_as_owner(db_session, "missing")

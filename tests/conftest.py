@@ -4,6 +4,8 @@ Every test must be hermetic: no network, no writes into the real ``var/``
 directory, and no leakage of the API's module-level singletons.
 """
 
+from types import SimpleNamespace
+
 import pytest
 from starlette.testclient import TestClient
 
@@ -13,7 +15,8 @@ from leadgen.api.app import app
 from leadgen.auth import rate_limit
 from leadgen.db import engine as db_engine
 from leadgen.db import migrate
-from leadgen.db.session import get_session_factory
+from leadgen.db import repositories as repo
+from leadgen.db.session import get_session_factory, session_scope
 
 # Credentials for the account the API fixtures create.
 ADMIN_USERNAME = "admin"
@@ -70,6 +73,17 @@ def db_session(auth_db):
     finally:
         session.rollback()
         session.close()
+
+
+@pytest.fixture
+def db_run(auth_db):
+    """A migrated temp database holding user "alice" and her run ``run-1`` (status running)."""
+    with session_scope() as db:
+        user = repo.users.create(
+            db, username="alice", username_normalized="alice", password_hash="h", recovery_code_hash="r"
+        )
+        repo.runs.create(db, run_id="run-1", user_id=user.id, query="query")
+        return SimpleNamespace(run_id="run-1", user_id=user.id)
 
 
 @pytest.fixture
