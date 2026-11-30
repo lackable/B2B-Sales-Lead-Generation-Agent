@@ -1,19 +1,17 @@
 """
 Custom logging handlers for the pipeline logging system.
 
-Three handlers are registered by setup_logging():
+Two handlers are registered by setup_logging():
 
-1. StructuredFileHandler  — writes JSON Lines to a rotating file (indefinite retention).
+1. StructuredFileHandler  — writes JSON Lines to one file per run (never rotated, indefinite retention).
 2. CentralLogHandler      — HTTP-POSTs batches to a Loki/Elastic endpoint (env-driven).
-3. WebSocketQueueHandler  — puts JSON strings into the ws_queue singleton for live streaming.
 
-All handlers serialise the record using _build_envelope() which enforces the
-canonical event envelope and applies API-key redaction before emission.
+Both serialise the record using _build_envelope() which enforces the canonical event
+envelope and applies API-key redaction before emission.
 """
 
 import json
 import logging
-import logging.handlers
 import os
 import threading
 import time
@@ -22,12 +20,20 @@ from datetime import datetime, timezone
 from itertools import count
 from typing import Optional
 
-from leadgen.core.telemetry.redact import redact
-from leadgen.core.telemetry.ws_broadcaster import ws_queue
+from leadgen.core.telemetry.redact import redact, scrub_secrets
 
 SCHEMA_VERSION = "1.1"
 _event_sequence = count(1)
 _event_sequence_lock = threading.Lock()
+
+
+def _scrub_strings(value):
+    """Mask credential query parameters in every string inside *value* (dicts and lists included)."""
+    if isinstance(value, dict):
+        return {k: _scrub_strings(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_strings(item) for item in value]
+    return scrub_secrets(value)
 
 
 def _build_envelope(record: logging.LogRecord) -> dict:
@@ -38,7 +44,7 @@ def _build_envelope(record: logging.LogRecord) -> dict:
       - agent       : str
       - run_id      : str
       - event_type  : str
-      - data        : dict  (event-specific payload, will be redacted)
+      - data        : dict  (event-specific payload, redacted and scrubbed of URL secrets)
       - component   : str   (defaults to record.name)
       - correlation_id : str | None
     """
@@ -72,52 +78,31 @@ def _build_envelope(record: logging.LogRecord) -> dict:
         "parent_execution_id": getattr(record, "parent_execution_id", None),
         "company": getattr(record, "company", None),
         "branch": getattr(record, "branch", None),
-        "data": redact(raw_data),
+        "data": _scrub_strings(redact(raw_data)),
     }
     record._structured_envelope = envelope
     return envelope
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 1. Rotating JSONL file handler
+# 1. JSONL file handler
 # ─────────────────────────────────────────────────────────────────────────────
 
-class StructuredFileHandler(logging.handlers.RotatingFileHandler):
+class StructuredFileHandler(logging.FileHandler):
     """
-    Writes one JSON-encoded envelope per line to a rotating log file.
+    Writes one JSON-encoded envelope per line to the run's log file.
 
-    maxBytes=50 MB  — rotate when a shard reaches 50 MB.
-    backupCount=0   — keep ALL shards (indefinite retention).
+    The file is never rotated: the visualizer broker tails it by byte offset, so a
+    rollover would silently break the live view. Every run gets its own file.
+    The file is opened on the first event and the stream is kept open afterwards.
     """
 
     def __init__(self, log_file: str):
         os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
-        super().__init__(
-            filename=log_file,
-            maxBytes=50 * 1024 * 1024,  # 50 MB
-            backupCount=0,               # keep everything
-            encoding="utf-8",
-            delay=True,
-        )
+        super().__init__(filename=log_file, encoding="utf-8", delay=True)
 
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            envelope = _build_envelope(record)
-            line = json.dumps(envelope, default=str, ensure_ascii=False) + "\n"
-            # Bypass RotatingFileHandler.emit() to control the exact line written.
-            self.acquire()
-            try:
-                if self.shouldRollover(record):
-                    self.doRollover()
-                stream = self.stream
-                if stream is None:
-                    stream = self._open()
-                stream.write(line)
-                stream.flush()
-            finally:
-                self.release()
-        except Exception:
-            self.handleError(record)
+    def format(self, record: logging.LogRecord) -> str:
+        return json.dumps(_build_envelope(record), default=str, ensure_ascii=False)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -137,8 +122,8 @@ class CentralLogHandler(logging.Handler):
     def __init__(self):
         super().__init__()
         self._url: Optional[str] = os.getenv("CENTRAL_LOG_URL", "").strip() or None
-        self._batch_size: int = int(os.getenv("CENTRAL_LOG_BATCH_SIZE", "50"))
-        self._flush_interval: float = float(os.getenv("CENTRAL_LOG_FLUSH_INTERVAL_S", "5"))
+        self._batch_size: int = int(os.getenv("CENTRAL_LOG_BATCH_SIZE", "").strip() or "50")
+        self._flush_interval: float = float(os.getenv("CENTRAL_LOG_FLUSH_INTERVAL_S", "").strip() or "5")
         self._buffer: list = []
         self._lock = threading.Lock()
         self._last_flush = time.monotonic()
@@ -162,6 +147,10 @@ class CentralLogHandler(logging.Handler):
                 self._flush()
         except Exception:
             self.handleError(record)
+
+    def flush(self) -> None:
+        """Send whatever is still buffered (also called when logging shuts down)."""
+        self._flush()
 
     def _flush_loop(self) -> None:
         while True:
@@ -191,25 +180,3 @@ class CentralLogHandler(logging.Handler):
             urllib.request.urlopen(req, timeout=5)
         except Exception:
             pass  # Central log server is best-effort; never crash the agent
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 3. WebSocket queue handler
-# ─────────────────────────────────────────────────────────────────────────────
-
-class WebSocketQueueHandler(logging.Handler):
-    """
-    Serialises each log record as a JSON string and puts it onto ws_queue
-    (the asyncio.Queue read by the FastAPI WebSocket broadcaster).
-
-    Non-blocking: if the queue is full the record is silently dropped so the
-    agent is never stalled by a slow or disconnected browser client.
-    """
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            envelope = _build_envelope(record)
-            line = json.dumps(envelope, default=str, ensure_ascii=False)
-            ws_queue.put_nowait(line)
-        except Exception:
-            pass  # Never crash the agent due to logging

@@ -1,7 +1,7 @@
 """Hunter.io endpoints: /hunter/*"""
 
 import asyncio
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException
 
@@ -14,8 +14,25 @@ from leadgen.api.schemas import (
 )
 from leadgen.api.state import _email_store
 from leadgen.core.clients.hunter import find_email_by_linkedin
+from leadgen.core.telemetry.redact import scrub_secrets
 
 router = APIRouter(tags=["hunter"])
+
+
+def _hunter_error_detail(reply: Any) -> Optional[str]:
+    """Hunter's own error message when the reply is an error body, else None."""
+    if not isinstance(reply, dict):
+        return None
+    errors = reply.get("errors")
+    if errors:
+        first = errors[0] if isinstance(errors, list) else errors
+        if isinstance(first, dict):
+            first = first.get("details") or first.get("id") or first
+        return scrub_secrets(str(first))
+    status = reply.get("status_code")
+    if isinstance(status, int) and not 200 <= status < 300:
+        return f"Hunter returned HTTP {status}"
+    return None
 
 
 @router.post("/hunter/find-email")
@@ -34,11 +51,16 @@ async def hunter_find_email(req: HunterEmailRequest):
             domain=req.domain,
             company=req.company,
         )
-        return res
     except ValueError as val_err:
-        raise HTTPException(400, str(val_err))
+        raise HTTPException(400, scrub_secrets(str(val_err)))
     except Exception as exc:
-        raise HTTPException(500, f"Hunter API error: {exc}")
+        raise HTTPException(500, scrub_secrets(f"Hunter API error: {exc}"))
+
+    # Never forward Hunter's own 401: the frontend treats any 401 as an expired login session.
+    detail = _hunter_error_detail(res)
+    if detail:
+        raise HTTPException(502, detail)
+    return res
 
 
 @router.get("/hunter/email-count")
@@ -46,7 +68,7 @@ async def hunter_email_count_endpoint(domain: str):
     """
     Check how many emails Hunter.io has indexed for a given domain.
     FREE endpoint — does not consume Hunter credits.
-    Returns { domain, count }.
+    Returns { domain, count }; count is null when Hunter could not be asked or failed.
     """
     count = await asyncio.to_thread(hunter_email_count, domain)
     return {"domain": domain, "count": count}
@@ -57,7 +79,8 @@ async def hunter_smart_enrich(req: HunterSmartEnrichRequest):
     """
     Smart sequential email enrichment:
     1. Groups DMs by company domain.
-    2. Calls Email Count per domain — skips companies where count == 0.
+    2. Calls Email Count per domain — skips companies where count == 0 and, without
+       spending credits, those whose count is unknown (no domain, error, missing key).
     3. For each eligible company, sequentially calls Email Finder on DMs (with LinkedIn URLs).
     4. Stops per company once 3 emails have been found.
     5. Returns enriched DMs pinned first, metadata about skipped/stopped companies.
@@ -76,6 +99,7 @@ async def hunter_smart_enrich(req: HunterSmartEnrichRequest):
 
     enriched: List[Dict] = []          # DMs with found emails
     skipped_companies: List[str] = []  # count == 0
+    unchecked_companies: List[str] = []  # count unknown (no domain / Hunter error / no key)
     stopped_at_cap: List[str] = []     # hit the 3-email cap
     no_indexed: set = set()            # dm IDs whose company had count=0
 
@@ -85,6 +109,10 @@ async def hunter_smart_enrich(req: HunterSmartEnrichRequest):
 
         # Step 1: Email Count gate
         count = await asyncio.to_thread(hunter_email_count, domain)
+        if count is None:
+            print(f"[SMART-ENRICH] ❔ {company_label} — email count unavailable, skipping", flush=True)
+            unchecked_companies.append(company_label)
+            continue
         if count == 0:
             print(f"[SMART-ENRICH] ⛔ {company_label} — email count=0, skipping", flush=True)
             skipped_companies.append(company_label)
@@ -137,6 +165,7 @@ async def hunter_smart_enrich(req: HunterSmartEnrichRequest):
         "enriched": enriched,
         "no_indexed_dm_ids": list(no_indexed),
         "skipped_companies": skipped_companies,
+        "unchecked_companies": unchecked_companies,
         "stopped_at_cap_companies": stopped_at_cap,
         "total_emails_found": len(enriched_ids),
     }

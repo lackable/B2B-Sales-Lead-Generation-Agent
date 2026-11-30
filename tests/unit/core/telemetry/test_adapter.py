@@ -1,13 +1,15 @@
 """Unit tests for leadgen.core.telemetry.adapter."""
 
-import asyncio
 import json
 import logging
 import os
+import subprocess
+import sys
 
 import pytest
 
-from leadgen.core.telemetry import adapter, context as context_module, handlers, registry
+from leadgen import config
+from leadgen.core.telemetry import adapter, context as context_module, registry
 from leadgen.core.telemetry.adapter import StructuredLoggerAdapter, setup_logging
 from leadgen.core.telemetry.context import push_log_context, reset_log_context
 
@@ -24,13 +26,6 @@ def _restore_registry():
     previous = registry.get_logger()
     yield
     registry.register_logger(previous)
-
-
-@pytest.fixture
-def isolated_ws_queue(monkeypatch):
-    queue = asyncio.Queue(maxsize=2000)
-    monkeypatch.setattr(handlers, "ws_queue", queue)
-    return queue
 
 
 def _make_logger(name):
@@ -172,7 +167,7 @@ def test_event_defaults_level_component_and_correlation(monkeypatch):
 # ── setup_logging ────────────────────────────────────────────────────────────
 
 
-def test_setup_logging_binds_registers_and_writes_jsonl(monkeypatch, isolated_var, isolated_ws_queue):
+def test_setup_logging_binds_registers_and_writes_jsonl(monkeypatch, isolated_var):
     monkeypatch.delenv("CENTRAL_LOG_URL", raising=False)
     monkeypatch.delenv("LOG_LEVEL", raising=False)
     monkeypatch.setattr(adapter, "_setup_done", False)
@@ -205,3 +200,56 @@ def test_setup_logging_binds_registers_and_writes_jsonl(monkeypatch, isolated_va
         pipeline_logger = logging.getLogger("pipeline")
         pipeline_logger.handlers.clear()
         pipeline_logger.propagate = True
+
+
+def test_setup_logging_has_no_websocket_handler(monkeypatch, isolated_var):
+    monkeypatch.delenv("CENTRAL_LOG_URL", raising=False)
+    monkeypatch.setattr(adapter, "_setup_done", False)
+    setup_logging(agent="shortlister", run_id="run-handlers")
+    try:
+        handler_names = sorted(type(h).__name__ for h in adapter._listener.handlers)
+        assert handler_names == ["CentralLogHandler", "StreamHandler", "StructuredFileHandler"]
+    finally:
+        adapter._shutdown_logging()
+        pipeline_logger = logging.getLogger("pipeline")
+        pipeline_logger.handlers.clear()
+        pipeline_logger.propagate = True
+
+
+def test_shutdown_logging_drains_queued_events_and_closes_the_file(monkeypatch, isolated_var):
+    monkeypatch.delenv("CENTRAL_LOG_URL", raising=False)
+    monkeypatch.setattr(adapter, "_setup_done", False)
+    logger = setup_logging(agent="shortlister", run_id="run-drain")
+    file_handler = next(h for h in adapter._listener.handlers if type(h).__name__ == "StructuredFileHandler")
+    try:
+        for number in range(300):
+            logger.event("progress", {"n": number})
+        adapter._shutdown_logging()
+
+        assert adapter._listener is None
+        assert file_handler.stream is None  # closed
+        log_file = isolated_var / "logs" / "run_run-drain.jsonl"
+        assert len(log_file.read_text(encoding="utf-8").splitlines()) == 300
+        adapter._shutdown_logging()  # calling it again (atexit after a manual stop) is a no-op
+    finally:
+        pipeline_logger = logging.getLogger("pipeline")
+        pipeline_logger.handlers.clear()
+        pipeline_logger.propagate = True
+
+
+def test_events_emitted_right_before_interpreter_exit_are_written(tmp_path):
+    script = (
+        "from leadgen.core.telemetry.adapter import setup_logging\n"
+        "logger = setup_logging(agent='shortlister', run_id='exit-run')\n"
+        "for n in range(3000):\n"
+        "    logger.event('progress', {'n': n})\n"
+    )
+    env = {**os.environ, "LOG_DIR": str(tmp_path), "LEADGEN_VAR_DIR": str(tmp_path), "CENTRAL_LOG_URL": ""}
+
+    completed = subprocess.run([sys.executable, "-c", script], env=env, cwd=config.ROOT_DIR, timeout=60,
+                               capture_output=True, text=True)
+
+    assert completed.returncode == 0, completed.stderr
+    lines = (tmp_path / "run_exit-run.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3000
+    assert json.loads(lines[-1])["data"] == {"n": 2999}

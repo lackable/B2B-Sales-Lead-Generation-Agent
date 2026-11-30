@@ -106,6 +106,46 @@ async def test_get_tools_keeps_existing_query_string(bd, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_get_tools_appends_token_with_ampersand_when_url_already_has_a_query(bd, monkeypatch):
+    state = _ClientState([_FakeTool("search_engine")])
+    monkeypatch.setattr(bd, "MultiServerMCPClient", _make_fake_client_cls(state))
+    _configure(monkeypatch, url="https://mcp.example/sse?groups=search", api_key="SECRET")
+
+    await bd.get_bright_data_tools()
+
+    assert state.constructed[0]["bright_data"]["url"] == "https://mcp.example/sse?groups=search&token=SECRET"
+
+
+@pytest.mark.asyncio
+async def test_get_tools_query_without_a_key_is_left_alone(bd, monkeypatch):
+    state = _ClientState([_FakeTool("search_engine")])
+    monkeypatch.setattr(bd, "MultiServerMCPClient", _make_fake_client_cls(state))
+    _configure(monkeypatch, url="https://mcp.example/sse?groups=search", api_key=None)
+
+    await bd.get_bright_data_tools()
+
+    assert state.constructed[0]["bright_data"]["url"] == "https://mcp.example/sse?groups=search"
+
+
+def test_bright_data_connection_describes_the_sse_server(bd, monkeypatch):
+    _configure(monkeypatch, url="https://mcp.example/sse", api_key="SECRET")
+
+    assert bd.bright_data_connection() == {
+        "url": "https://mcp.example/sse?token=SECRET",
+        "transport": "sse",
+        "timeout": 600.0,
+        "sse_read_timeout": 600.0,
+    }
+
+
+def test_bright_data_connection_requires_a_url(bd, monkeypatch):
+    _configure(monkeypatch, url=None, api_key="SECRET")
+
+    with pytest.raises(RuntimeError, match="BRIGHT_DATA_MCP_URL is not configured"):
+        bd.bright_data_connection()
+
+
+@pytest.mark.asyncio
 async def test_get_tools_missing_url_raises(bd, monkeypatch):
     _configure(monkeypatch, url=None, api_key=None)
     with pytest.raises(RuntimeError, match="BRIGHT_DATA_MCP_URL is not configured"):

@@ -45,8 +45,7 @@ dependencies = [
     "streamlit>=1.30.0",
     "selenium>=4.10.0",
     "webdriver-manager>=4.0.0",
-
-    # --- scripts/pivot_export.py ---
+    # DataFrames returned by tradingview-screener / yfinance
     "pandas>=2.0.0",
 ]
 

@@ -7,9 +7,9 @@ Architecture
 ------------
 LogRecord → QueueHandler (non-blocking, in agent thread)
                 └─► QueueListener (background daemon thread)
-                        ├─► StructuredFileHandler   → JSONL rotating file
+                        ├─► StructuredFileHandler   → JSONL file (one per run)
                         ├─► CentralLogHandler       → Loki/Elastic (optional)
-                        └─► WebSocketQueueHandler   → asyncio queue → browser WS
+                        └─► stderr StreamHandler    → warnings and errors
 
 Environment variables
 ---------------------
@@ -18,6 +18,7 @@ LOG_DIR        : Directory for JSONL log files (defaults to <repo>/var/logs)
 CENTRAL_LOG_URL: HTTP endpoint for central log server (optional)
 """
 
+import atexit
 import logging
 import logging.handlers
 import os
@@ -29,12 +30,27 @@ from leadgen.core.telemetry.context import get_log_context
 from leadgen.core.telemetry.handlers import (
     CentralLogHandler,
     StructuredFileHandler,
-    WebSocketQueueHandler,
 )
 from leadgen.core.telemetry.registry import register_logger
 
 _listener: Optional[logging.handlers.QueueListener] = None
 _setup_done: bool = False
+
+
+def _shutdown_logging() -> None:
+    """Stop the listener (it drains every queued record first), then flush and close its handlers."""
+    global _listener
+    listener, _listener = _listener, None
+    if listener is None:
+        return
+    listener.stop()
+    for handler in listener.handlers:
+        handler.flush()
+        handler.close()
+
+
+# The listener thread is a daemon: without this the last events could still be queued at exit.
+atexit.register(_shutdown_logging)
 
 
 def setup_logging(agent: str, run_id: str) -> logging.LoggerAdapter:
@@ -73,9 +89,6 @@ def setup_logging(agent: str, run_id: str) -> logging.LoggerAdapter:
         central_handler = CentralLogHandler()
         central_handler.setLevel(log_level)
 
-        ws_handler = WebSocketQueueHandler()
-        ws_handler.setLevel(log_level)
-
         # Also keep a simple stderr handler so operators see logs in the terminal
         stderr_handler = logging.StreamHandler(sys.stderr)
         stderr_handler.setLevel(logging.WARNING)
@@ -93,7 +106,6 @@ def setup_logging(agent: str, run_id: str) -> logging.LoggerAdapter:
             q,
             file_handler,
             central_handler,
-            ws_handler,
             stderr_handler,
             respect_handler_level=True,
         )

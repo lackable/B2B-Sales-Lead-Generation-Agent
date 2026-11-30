@@ -133,6 +133,39 @@ def test_rate_limit_wait_default_is_int():
     assert config.RATE_LIMIT_CYCLE_WAIT_SECONDS > 0
 
 
+def _reload_with_env(monkeypatch, **values):
+    for key, val in values.items():
+        monkeypatch.setenv(key, val)
+    return importlib.reload(config)
+
+
+def test_cost_settings_default_and_parse(monkeypatch):
+    try:
+        monkeypatch.delenv("OPENAI_INPUT_COST_PER_M", raising=False)
+        monkeypatch.delenv("OPENAI_OUTPUT_COST_PER_M", raising=False)
+        reloaded = importlib.reload(config)
+        assert (reloaded.PER_MILLION_INPUT_TK_COST, reloaded.PER_MILLION_OUTPUT_TK_COST) == (0.25, 2.0)
+
+        reloaded = _reload_with_env(monkeypatch, OPENAI_INPUT_COST_PER_M="1.5", OPENAI_OUTPUT_COST_PER_M="7")
+        assert (reloaded.PER_MILLION_INPUT_TK_COST, reloaded.PER_MILLION_OUTPUT_TK_COST) == (1.5, 7.0)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(config)
+
+
+def test_blank_cost_env_values_fall_back_to_defaults_instead_of_raising(monkeypatch):
+    try:
+        reloaded = _reload_with_env(monkeypatch, OPENAI_INPUT_COST_PER_M="", OPENAI_OUTPUT_COST_PER_M="  ")
+        assert (reloaded.PER_MILLION_INPUT_TK_COST, reloaded.PER_MILLION_OUTPUT_TK_COST) == (0.25, 2.0)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(config)
+
+
+def test_unused_dedup_by_name_setting_is_gone():
+    assert not hasattr(config, "DEDUP_BY_NAME")
+
+
 def test_env_alias_precedence_and_model_list_parsing():
     """Reload the module under controlled env vars to exercise precedence."""
     saved = {key: os.environ.get(key) for key in _ENV_KEYS}

@@ -78,7 +78,6 @@ MAX_SCRAPE_CALLS = 10       # Maximum BrightData/web-scrape tool calls in the re
 SCREENER_MARKET = "india"   # tradingview market key
 SCREENER_LIMIT = 60         # raw results to fetch
 TOP_N_COMPANIES = 10        # after cleaning, keep top N
-DEDUP_BY_NAME = True        # drop BSE duplicate if NSE present
 
 # ── LLM / OpenAI-compatible endpoint ──────────────────────────────────────────
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL")
@@ -94,8 +93,8 @@ OPENAI_MODELS = (
 
 RATE_LIMIT_CYCLE_WAIT_SECONDS = int(os.getenv("RATE_LIMIT_CYCLE_WAIT_SECONDS", "65"))
 
-PER_MILLION_INPUT_TK_COST = float(os.getenv("OPENAI_INPUT_COST_PER_M", "0.250"))
-PER_MILLION_OUTPUT_TK_COST = float(os.getenv("OPENAI_OUTPUT_COST_PER_M", "2.000"))
+PER_MILLION_INPUT_TK_COST = float(os.getenv("OPENAI_INPUT_COST_PER_M", "").strip() or "0.250")
+PER_MILLION_OUTPUT_TK_COST = float(os.getenv("OPENAI_OUTPUT_COST_PER_M", "").strip() or "2.000")
 
 # ── Bright Data MCP ────────────────────────────────────────────────────────────
 BRIGHT_DATA_MCP_URL = os.getenv("BRIGHT_DATA_MCP_URL")

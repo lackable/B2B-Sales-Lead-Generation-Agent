@@ -9,7 +9,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from leadgen import config
 from leadgen.api.app import app
-from leadgen.api.state import ws_log_clients
+from leadgen.api.state import visualizer_broker
 from leadgen.auth import rate_limit
 from leadgen.db.models import ROLE_ADMIN, AuthSession
 from leadgen.db.session import get_session_factory
@@ -389,7 +389,7 @@ def test_configured_origin_and_safe_methods_are_allowed(client):
 
 def test_websocket_requires_a_session(client):
     with pytest.raises(WebSocketDisconnect) as exc:
-        with client.websocket_connect("/ws/logs") as socket:
+        with client.websocket_connect("/ws/visualizer") as socket:
             socket.receive_text()
 
     assert exc.value.code == 1008
@@ -399,7 +399,7 @@ def test_websocket_rejects_a_foreign_origin(client):
     _setup(client)
 
     with pytest.raises(WebSocketDisconnect) as exc:
-        with client.websocket_connect("/ws/logs", headers={"Origin": "http://evil.test"}) as socket:
+        with client.websocket_connect("/ws/visualizer", headers={"Origin": "http://evil.test"}) as socket:
             socket.receive_text()
 
     assert exc.value.code == 1008
@@ -408,8 +408,8 @@ def test_websocket_rejects_a_foreign_origin(client):
 def test_websocket_accepts_a_valid_session(client):
     _setup(client)
 
-    with client.websocket_connect("/ws/logs", headers={"Origin": config.CORS_ALLOWED_ORIGINS[0]}) as socket:
+    with client.websocket_connect("/ws/visualizer", headers={"Origin": config.CORS_ALLOWED_ORIGINS[0]}) as socket:
         assert socket is not None
-        assert len(ws_log_clients) == 1
+        assert len(visualizer_broker.clients) == 1
 
-    assert ws_log_clients == []
+    assert visualizer_broker.clients == set()

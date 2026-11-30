@@ -36,6 +36,24 @@ def _setup_quiet_exception_handler():
         pass
 
 
+def bright_data_connection() -> dict:
+    """MCP connection settings for the Bright Data server (URL from config, API key added unless already in it)."""
+    url = config.BRIGHT_DATA_MCP_URL
+    if not url:
+        log_print("MCP Failed: BRIGHT_DATA_MCP_URL is not set.")
+        raise RuntimeError("MCP Failed: BRIGHT_DATA_MCP_URL is not configured in environment.")
+
+    if config.BRIGHT_DATA_API_KEY and "token=" not in url:
+        url = f"{url}{'&' if '?' in url else '?'}token={config.BRIGHT_DATA_API_KEY}"
+
+    return {
+        "url": url,
+        "transport": "sse",
+        "timeout": 600.0,
+        "sse_read_timeout": 600.0,
+    }
+
+
 async def reset_bright_data_tools():
     """Resets cached MCP tools and client so subsequent calls establish a new connection."""
     global _mcp_client, _cached_tools
@@ -72,13 +90,7 @@ async def get_bright_data_tools(max_retries: int = 5, initial_backoff: float = 0
         if _cached_tools is not None and not force_refresh:
             return _cached_tools
 
-        url = config.BRIGHT_DATA_MCP_URL
-        if not url:
-            log_print("MCP Failed: BRIGHT_DATA_MCP_URL is not set.")
-            raise RuntimeError("MCP Failed: BRIGHT_DATA_MCP_URL is not configured in environment.")
-
-        if "?" not in url and config.BRIGHT_DATA_API_KEY:
-            url = f"{url}?token={config.BRIGHT_DATA_API_KEY}"
+        connection = bright_data_connection()
 
         backoff = initial_backoff
         last_exception = None
@@ -86,14 +98,7 @@ async def get_bright_data_tools(max_retries: int = 5, initial_backoff: float = 0
         for attempt in range(1, max_retries + 1):
             try:
                 log_print(f"Connecting to Bright Data MCP server (attempt {attempt}/{max_retries})...")
-                client = MultiServerMCPClient({
-                    "bright_data": {
-                        "url": url,
-                        "transport": "sse",
-                        "timeout": 600.0,
-                        "sse_read_timeout": 600.0,
-                    }
-                })
+                client = MultiServerMCPClient({"bright_data": connection})
                 tools = await client.get_tools()
                 if not tools:
                     log_print("MCP Failed: Server returned 0 tools.")
