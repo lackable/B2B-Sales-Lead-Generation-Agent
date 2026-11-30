@@ -1,5 +1,20 @@
 # Learnings
 
+## 2026-11-30 — Location keywords "us"/"uk" matched inside other words [api, bug]
+
+- Status: FIXED 2026-11-30 — "us", "usa" and "uk" must now be whole words (`re.search(r"\b…\b")`)
+- Finding: `extract_location_from_query` tested `"us" in q_lower` before Germany/Canada, so "Top **indus**trial companies in Germany" and "**Bus**iness software firms in Canada" returned `United States`; "uk" matched "**uk**raine".
+- Remaining edges (not fixed): the pronoun "us" ("help us find German firms") still reads as United States; "india" still matches "indiana".
+- Related: `src/leadgen/api/parsers.py`, `tests/unit/api/test_api_parsers.py`
+
+## 2026-11-30 — 3 tests fail on Linux, so GitHub CI has been red since 2026-09-28 [testing, ci]
+
+- Type: pitfall
+- Finding: `test_run_installs_windows_selector_policy_only_on_win32` (shortlister + linkedin_finder CLI tests) fakes `sys.platform="win32"`, then the CLI touches `asyncio.WindowsSelectorEventLoopPolicy`, which does not exist on Linux. `test_db_repositories.py::test_create_assigns_an_id_and_defaults` asserts `created_at == updated_at`, but `TimestampMixin` calls `utcnow()` twice, so they differ by microseconds on Linux.
+- Evidence: every GitHub Actions run on `main`/`saksham`/`cloud-test` failed at "Tests (pytest)" with exactly these 3; reproduced locally on Linux at `b1284d7` before any change.
+- Implication: the suite only passes on Windows. Not fixed yet (needs a user decision).
+- Related: `tests/unit/agents/*/test_*_cli.py`, `tests/unit/db/test_db_repositories.py`, `src/leadgen/db/base.py`
+
 ## 2026-09-28 — The frontend did not build at HEAD: a deleted file was still imported [frontend, bug]
 
 - Type: bug
@@ -10,6 +25,7 @@
 
 ## 2026-09-26 — `str.lstrip("www.")` corrupts domains starting with "w" [api, bug]
 
+- Status: FIXED 2026-11-30 (`removeprefix("www.")`, regression cases in `test_api_parsers.py`)
 - Type: bug
 - Finding: `src/leadgen/api/parsers.py:68` strips the *character set* `{w, .}` rather than the prefix, so `https://www.walmart.com` → `almart.com` and `https://web.com` → `eb.com`. The corrupted value is used as the domain for Hunter's email-count gate and email-finder calls.
 - Evidence: `.venv\Scripts\python.exe -m pytest tests/unit/api/test_api_parsers.py -q` — passed, but the tests deliberately use non-`w` domains; direct check in the same test session reproduced `walmart.com` → `almart.com`.
