@@ -2,23 +2,11 @@ import asyncio
 
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
-from leadgen import config
+from leadgen.core.clients.bright_data import bright_data_connection
 
 
 async def main():
-    token = config.BRIGHT_DATA_API_KEY
-
-    if not token:
-        raise ValueError("BRIGHT_DATA_API_KEY (or BRIGHTDATA_TOKEN) not found in the root .env")
-
-    client = MultiServerMCPClient(
-        {
-            "bright_data": {
-                "transport": "streamable_http",
-                "url": f"https://mcp.brightdata.com/mcp?token={token}",
-            }
-        }
-    )
+    client = MultiServerMCPClient({"bright_data": bright_data_connection()})
 
     tools = await client.get_tools()
 

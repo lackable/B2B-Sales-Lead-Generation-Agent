@@ -22,7 +22,8 @@ export default function LogStream({ url, active, onDone, label }) {
     setLines([]);
     setStreamStatus('connecting');
 
-    const es = new EventSource(url);
+    // withCredentials sends the session cookie, which the SSE endpoint requires.
+    const es = new EventSource(url, { withCredentials: true });
     esRef.current = es;
 
     es.addEventListener('log', (e) => {
@@ -42,13 +43,14 @@ export default function LogStream({ url, active, onDone, label }) {
     // Keepalive pings — ignore
     es.addEventListener('ping', () => {});
 
+    // No auto-reconnect: the server replays its whole buffer on connect, so a
+    // reconnect would duplicate every line. Tell the parent instead, so the
+    // next run can open a fresh stream.
     es.onerror = () => {
-      // Only treat as error if not gracefully closed
-      if (es.readyState !== EventSource.CLOSED) {
-        setStreamStatus('error');
-      }
+      setStreamStatus('error');
       es.close();
       esRef.current = null;
+      onDone?.('error');
     };
 
     return () => {

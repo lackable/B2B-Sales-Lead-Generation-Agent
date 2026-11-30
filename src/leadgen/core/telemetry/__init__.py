@@ -18,7 +18,6 @@ from leadgen.core.telemetry.lifecycle import subagent_lifecycle
 from leadgen.core.telemetry.log_store import LogStore, set_logger
 from leadgen.core.telemetry.registry import emit_event, get_logger, register_logger
 from leadgen.core.telemetry.snapshots import sanitize_decision_makers
-from leadgen.core.telemetry.ws_broadcaster import ws_queue
 
 __all__ = [
     "setup_logging",
@@ -34,5 +33,4 @@ __all__ = [
     "register_logger",
     "get_logger",
     "emit_event",
-    "ws_queue",
 ]

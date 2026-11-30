@@ -9,6 +9,9 @@ from langchain_core.messages import HumanMessage
 
 from leadgen import config
 from leadgen.agents.shortlister import cli
+from leadgen.db.models import Company, Contact, RunResult
+from leadgen.db.repositories.runs import SAVE_FAILED_EXIT_CODE, SAVE_FAILED_MESSAGE
+from leadgen.db.session import session_scope
 
 
 class CapturingLogger:
@@ -139,11 +142,26 @@ def test_run_prepares_dirs_and_runs_main(monkeypatch, isolated_var):
     def fake_asyncio_run(coro):
         coro.close()  # never awaited on purpose — keep the warning out of the log
         calls.append("asyncio.run")
+        return 0
 
     monkeypatch.setattr(asyncio, "run", fake_asyncio_run)
 
-    cli.run()
+    cli.run()  # exit code 0 raises no SystemExit
     assert calls == ["dirs", "asyncio.run"]
+
+
+def test_run_exits_with_the_exit_code_main_returned(monkeypatch, isolated_var):
+    monkeypatch.setattr(config, "ensure_runtime_dirs", lambda: None)
+
+    async def failing_main():
+        return 1
+
+    monkeypatch.setattr(cli, "main", failing_main)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.run()
+
+    assert excinfo.value.code == 1
 
 
 def test_run_installs_windows_selector_policy_only_on_win32(monkeypatch, isolated_var):
@@ -155,10 +173,14 @@ def test_run_installs_windows_selector_policy_only_on_win32(monkeypatch, isolate
 
     monkeypatch.setattr(asyncio, "run", fake_asyncio_run)
     monkeypatch.setattr(asyncio, "set_event_loop_policy", applied.append)
+    # The policy class only exists on Windows builds of CPython; stub it so the
+    # simulated win32 branch runs on every OS.
+    selector_policy = object()
+    monkeypatch.setattr(asyncio, "WindowsSelectorEventLoopPolicy", lambda: selector_policy, raising=False)
 
     monkeypatch.setattr(cli.sys, "platform", "win32")
     cli.run()
-    assert len(applied) == 1
+    assert applied == [selector_policy]
 
     applied.clear()
     monkeypatch.setattr(cli.sys, "platform", "linux")
@@ -169,15 +191,17 @@ def test_run_installs_windows_selector_policy_only_on_win32(monkeypatch, isolate
 # ── main(): happy path ─────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_main_runs_graph_with_query_and_reports_summary(cli_env, monkeypatch):
-    monkeypatch.setenv("PIPELINE_RUN_ID", "run-42")
+async def test_main_runs_graph_with_query_and_reports_summary(cli_env, monkeypatch, db_run):
+    monkeypatch.setenv("PIPELINE_RUN_ID", db_run.run_id)
     cli_env["argv"]("Indian specialty chemicals above 500 Cr")
 
     result = {
         "verified_companies": [
             {"name": "Acme Chem", "ticker": "ACME", "revenue_ttm": 5_000_000_000.0,
              "website": "https://acme.example", "linkedin_verified": "https://linkedin.com/company/acme",
-             "linkedin_confirmed": True},
+             "linkedin_confirmed": True,
+             "decision_makers": [{"name": "Asha Rao", "position": "CEO",
+                                  "linkedin_url": "https://www.linkedin.com/in/asha-rao"}]},
             # a company with no revenue hit renders "N/A" instead of a formatted number
             {"name": "Beta Ltd", "ticker": "BETA", "revenue_ttm": 0,
              "website": "NOT FOUND", "linkedin_verified": "NOT FOUND",
@@ -186,16 +210,16 @@ async def test_main_runs_graph_with_query_and_reports_summary(cli_env, monkeypat
     }
     cli_env["graph"].result = result
 
-    await cli.main()
+    assert await cli.main() == 0
 
     # session id comes from the injected env var, and the graph got the query
-    assert FakePipelineLogger.instances[0].session_id == "run-42"
+    assert FakePipelineLogger.instances[0].session_id == "run-1"
     sent = cli_env["recorder"]["state"]
     assert sent == {"messages": [HumanMessage(content="Indian specialty chemicals above 500 Cr")]}
 
     runnable_config = cli_env["recorder"]["config"]
     assert runnable_config["configurable"] == {
-        "thread_id": "run-42",
+        "thread_id": "run-1",
         "screener_market": config.SCREENER_MARKET,
         "screener_limit": config.SCREENER_LIMIT,
         "top_n_companies": config.TOP_N_COMPANIES,
@@ -220,6 +244,36 @@ async def test_main_runs_graph_with_query_and_reports_summary(cli_env, monkeypat
     assert "Unverified ⚠️" in out
     assert "Rev: N/A" in out
     assert "Total API Cost:     $0.000065" in out
+
+    # results are saved under the run, as its owner; "Beta Ltd" has no website so it is skipped
+    assert "Results saved to the database (run run-1)" in out
+    with session_scope() as db:
+        company = db.query(Company).one()
+        assert (company.domain, company.updated_by) == ("acme.example", db_run.user_id)
+        assert db.query(RunResult).one().revenue == 5_000_000_000.0
+        assert db.query(Contact).one().name == "Asha Rao"
+
+
+@pytest.mark.asyncio
+async def test_main_does_not_save_without_a_run_id(cli_env, monkeypatch):
+    monkeypatch.delenv("PIPELINE_RUN_ID", raising=False)
+    cli_env["argv"]("anything")
+
+    await cli.main()
+
+    assert "PIPELINE_RUN_ID is not set: results are not saved to the database." in cli_env["out"]()
+
+
+@pytest.mark.asyncio
+async def test_main_exits_with_the_save_failed_code_when_saving_fails(cli_env, monkeypatch, auth_db):
+    monkeypatch.setenv("PIPELINE_RUN_ID", "run-that-does-not-exist")
+    cli_env["argv"]("anything")
+
+    with pytest.raises(SystemExit) as exited:
+        await cli.main()
+
+    assert exited.value.code == SAVE_FAILED_EXIT_CODE
+    assert SAVE_FAILED_MESSAGE in cli_env["out"]()
 
 
 @pytest.mark.asyncio
@@ -261,7 +315,7 @@ async def test_main_prompts_for_query_when_no_arguments(cli_env, monkeypatch):
 async def test_main_exits_early_on_empty_input(cli_env, monkeypatch):
     cli_env["argv"]("   ")
 
-    await cli.main()
+    assert await cli.main() == 1
 
     assert cli_env["logger"].types() == ["pipeline_error"]
     assert cli_env["logger"].events[0]["data"] == {"error": "Empty input. Exiting."}
@@ -275,7 +329,7 @@ async def test_main_reports_graph_errors(cli_env, monkeypatch):
     cli_env["argv"]("anything")
     cli_env["graph"].error = RuntimeError("screener exploded")
 
-    await cli.main()
+    assert await cli.main() == 1
 
     types = cli_env["logger"].types()
     assert types == ["pipeline_start", "pipeline_error"]
@@ -318,17 +372,15 @@ async def test_main_handles_missing_verified_companies_key(cli_env):
 
 
 @pytest.mark.asyncio
-async def test_summary_print_breaks_on_incomplete_company_records(cli_env):
-    """Documents current fragility: the summary line formats ticker/website/LinkedIn
-    with ``:<width``, so a company record whose values are ``None`` (rather than
-    missing-but-populated strings) raises TypeError *after* the pipeline succeeded."""
+async def test_summary_prints_na_for_incomplete_company_records(cli_env):
+    """A company record whose ticker/website/LinkedIn are ``None`` must not crash the summary."""
     cli_env["argv"]("query")
-    cli_env["graph"].result = {"verified_companies": [{"name": "No Fields Ltd"}]}
+    cli_env["graph"].result = {"verified_companies": [{"name": "No Fields Ltd"}, {}]}
 
-    await cli.main()
+    assert await cli.main() == 0
 
-    # pipeline_end is emitted before the summary is printed, so the crash adds a
-    # pipeline_error *after* it (the run itself already succeeded and saved its files)
-    assert cli_env["logger"].types() == ["pipeline_start", "pipeline_end", "pipeline_error"]
-    error = cli_env["logger"].events[-1]["data"]
-    assert "unsupported format string passed to NoneType.__format__" in error["error"]
+    assert cli_env["logger"].types() == ["pipeline_start", "pipeline_end"]
+    out = cli_env["out"]()
+    assert "No Fields Ltd" in out
+    assert "LinkedIn: N/A [Unverified" in out
+    assert "(N/A     )" in out

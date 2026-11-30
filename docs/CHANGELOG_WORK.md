@@ -1,5 +1,46 @@
 # Work Changelog
 
+## 2026-11-30 — Runs and leads in app.db, audit columns, auth fixes [db, api, agents, auth]
+
+- Actor: Claude Code (deliver workflow), branch `feat/runs-db` from `cloud-test@b1284d7`
+- Goal: one production-style SQLite DB that stores runs and leads; audit columns on every table; small auth fixes; Excel export built from the DB.
+- Changed: `src/leadgen/db/{base.py,models/*,repositories/*,migrations/versions/0002_audit_columns.py,migrations/versions/0003_create_runs_and_leads_tables.py}`; `src/leadgen/auth/{service.py,dependencies.py,errors.py}`; `src/leadgen/agents/persistence.py` (new), `src/leadgen/agents/{shortlister,linkedin_finder}/cli.py`; `src/leadgen/api/{runner.py,state.py}`, `src/leadgen/api/routers/{shortlister,linkedin,hunter,exports}.py`; `src/leadgen/core/exporters/builder.py` (docstring); tests under `tests/unit/{db,auth,api,agents}` and `tests/integration/test_api_endpoints.py`, `tests/conftest.py`; docs.
+- Implementation: see ADR-2026-11-30-2. Checkpoints were left alone at the user's request.
+- Why: leads and Hunter emails were only in Excel files and memory; failed saves and run ownership were invisible.
+- Verification: `.venv/bin/python -m pytest -q` — 849 passed, 2 failed (Windows-only event-loop tests that also fail on Linux at the base commit); `-m ruff check .` — passed; migration upgrade tested on a database holding 0001 data; export company rows proven equal to the old Excel round trip.
+- Follow-up: see `TASKS.md` (Next).
+- Commit: see `git log cloud-test..feat/runs-db`
+## 2026-11-30 — Review-fix batch: agents, API, telemetry, exporters, scripts, frontend tests, CI [agents, api, frontend, ci, testing]
+
+- Actor: Claude Code
+- Goal: act on two code reviews (agents; API/telemetry/exporters/scripts), close their test gaps, add a frontend test suite, and make CI green on Linux.
+- Changed: agents (`agents/*/cli.py`, `configuration.py`, `graph.py`, `state.py`, `shortlister/{prompts,verifier}.py`, `core/llm.py`, `core/telemetry/callbacks.py`) — CLIs exit 1 on failure/empty input, `session_id` kept through the LinkedIn Finder graph, India-only market, dead supervisor subgraph and unreachable retry sleeps removed, deprecations fixed; API (`api/{runner,parsers,state,app}.py`, `routers/{exports,hunter,linkedin,shortlister,ws}.py`) — `/reset` 409 during a run, `/ws/logs` removed, India-only location, Hunter errors → 502 and `unchecked_companies`, `.xlsx`-only downloads, report adopted only if written this run; telemetry/exporters (`core/telemetry/{adapter,handlers,redact,__init__}.py`, `ws_broadcaster.py` deleted, `core/exporters/builder.py` dead pivot code removed, `core/clients/bright_data.py`, `config.py`) — no rotation, token counts visible, `scrub_secrets`; scripts/tooling (`scripts/pivot_export.py`, `scripts/print_brightdata_tools.py`, `Makefile`, `pyproject.toml`); frontend (`LinkedInPanel.jsx`, `LogStream.jsx`, `DashboardPage.jsx`, `ExcelExportButton.jsx`, `vite.config.js`, `package.json`, new `*.test.*` files, `src/test/`); CI (`.github/workflows/ci.yml` frontend job); tests under `tests/unit/**`.
+- Implementation: three parallel lanes (agents; API/telemetry/exporters/scripts; frontend) plus a lead who fixed the CI win32 tests, added `scrub_secrets`, merged PR #3 (`88680b6`) and ran the final offline verification. Decisions taken with the user are in ADR-2026-11-30-1.
+- Why: the reviews found a crashed run reported as done (exit 0), mixed-up output files (`*_default_session`), Hunter 401s logging the user out, unknown email counts treated as "no emails", and a frontend that had no tests; CI was red on Linux.
+- Verification: offline full suite (`unshare -n`, empty `TIKTOKEN_CACHE_DIR`) — 928 passed, 1 failed (`test_db_repositories.py::test_create_assigns_an_id_and_defaults`, pre-existing, left to the auth/db session); baseline before the batch was 792 passed, 3 failed; `ruff check .` — clean; frontend `npm test` — 22 files / 312 tests passed; `npx oxlint` — 3 pre-existing warnings; `npm run build` — OK.
+- Follow-up: auth/db review findings A1–A18 and the db timestamp CI failure are handed to the auth/db session; `npm audit` reports 3 high-severity advisories in existing vite 8.2.0 / nanoid / source-map-js (untouched).
+- Commit: `220d306`, `4be5570`, `f6a453e`, `4e1246e`, `19e9293`, `9420656`, merge `88680b6`
+
+## 2026-11-30 — Fix domain + location parsing bugs; build the frontend in CI [api, bug, ci]
+
+- Actor: Claude Code
+- Goal: fix the two parsing bugs found during feature planning and make CI build the frontend.
+- Changed: `src/leadgen/api/parsers.py` (`extract_domain_from_url` uses `removeprefix("www.")`; `extract_location_from_query` matches "us"/"usa"/"uk" as whole words), `tests/unit/api/test_api_parsers.py` (regression cases), `.github/workflows/ci.yml` (new `frontend` job: `npm ci` + `npm run build` on Node 22).
+- Why: `lstrip("www.")` sent wrong domains to Hunter (`www.wipro.com` → `ipro.com`) and would corrupt a domain dedup key; "industrial companies in Germany" resolved to United States.
+- Verification: `pytest -q` on Linux — 802 passed, 3 failed (pre-existing Linux-only failures, see `LEARNINGS.md`); `ruff check .` — passed; `npm ci && npm run build` — passed locally.
+- Commit: see branch `claude/fix-domain-location-ci`
+
+## 2026-09-28 — Local session auth across API, WebSockets and dashboard [auth, security, frontend]
+
+- Actor: Command Code
+- Goal: Implement the approved plan in `docs/plans/AUTH_PLAN.md`: username/password accounts in a local SQLite database, session cookies for every endpoint, an admin who creates users, and a recovery-code path for forgotten passwords.
+- Changed: new `src/leadgen/db/**` (models, repositories, programmatic Alembic runner, migration `0001`) and `src/leadgen/auth/**` (passwords, recovery codes, tokens, service, dependencies, CSRF, rate limits, schemas, CLI); new `src/leadgen/api/routers/{auth,admin}.py`; `api/app.py` (guarded routers, CORS from settings, `OriginCheckMiddleware`, `AuthError` handler, startup migration + session purge); `api/routers/ws.py` (handshake auth); `config.py`; `pyproject.toml`; `alembic.ini`; `.env.example`; frontend `src/lib/http.js`, `src/auth/**`, `src/pages/**`, `src/components/auth/**`, `App.jsx`, `Header.jsx`, `LogStream.jsx`, the four fetching components, `index.css`; tests `tests/unit/{db,auth,api}/**`, `tests/conftest.py`, `tests/integration/test_api_endpoints.py`.
+- Implementation: the layered plan was followed in order — `db` (models → migration → repositories), then `auth` (`AuthService` holds every use-case and owns its transaction), then the API (router-level `dependencies=[Depends(require_user)]`, sync handlers so argon2 and SQLite never block the loop), then the frontend (`apiFetch` everywhere, `AuthContext` boot via `/auth/setup-status` + `/auth/me`, `RequireAuth`/`RequireAdmin`, one-time-credentials dialog). `git mv` could not be used for the App.jsx split (the body moved to `pages/DashboardPage.jsx` while `App.jsx` became the router). Two bugs found and fixed on the way: the recovery-code alphabet was 31 symbols (99 bits, not the specified 100) — replaced with Crockford base32; and the deleted `agent-run-visualizer (2).jsx` left `App.jsx` importing a file that no longer existed, so the frontend could not build at HEAD — restored from `f981452` and moved to `frontend/src/components/AgentRunVisualizer.jsx`.
+- Why: the API was completely unauthenticated while it spends paid API credits and starts subprocesses; the plan's requirements (username login, first user = admin, recovery codes, HttpOnly cookie) were confirmed with the user beforehand.
+- Verification: `.venv\Scripts\python.exe -m pytest -q` — passed (795 passed, 3 pre-existing warnings); `-m ruff check .` — passed; frontend `npm run lint` (0 errors), `npm test` (3 passed), `npm run build` — passed; API smoke on a scratch database: `/health` 200, `/shortlister/status` 401 → 200 after login, cross-origin POST 403, WebSocket without a cookie closed with 1008; **Selenium walk-through against the live dev servers** (17/17 checks): first run → `/setup` → recovery code dialog → dashboard → logout → case-insensitive login → admin page → create user (temporary password + code) → forced `/change-password` with a rotated code → non-admin bounced from `/admin/users` → recovery-code reset (messy lowercase input) → login with the new password → account page.
+- Follow-up: production still serves the dashboard and API from two origins; the plan's open point about a single-origin reverse proxy with `COOKIE_SECURE=true` remains. The `TASKS.md` list of pre-existing defects is untouched.
+- Commit: `08cdda7` + `b1284d7`
+
 ## 2026-09-26 — Add a 642-test hermetic unit/integration suite [testing]
 
 - Actor: Command Code

@@ -1,5 +1,6 @@
 """Unit tests for :mod:`leadgen.core.llm`."""
 
+import asyncio
 from datetime import datetime
 
 import pytest
@@ -11,11 +12,8 @@ from leadgen.core.llm import (
     MAX_TOOL_OUTPUT_CHARS,
     DeploymentManager,
     get_chat_model,
-    get_model_token_limit,
     get_today_str,
     invoke_model_with_rate_limit_retry,
-    is_token_limit_exceeded,
-    remove_up_to_last_ai_message,
     sanitize_input_messages,
     think_tool,
     truncate_tool_output,
@@ -47,6 +45,46 @@ async def test_deployment_manager_rotation_and_full_cycle():
     # Wrapping back to index 0 is the only "full cycle"
     assert await manager.switch_deployment() == ("a", True, "c")
     assert await manager.switch_deployment() == ("b", False, "a")
+
+
+@pytest.mark.asyncio
+async def test_switch_deployment_only_advances_away_from_the_model_that_failed():
+    manager = DeploymentManager(["a", "b", "c"])
+
+    assert await manager.switch_deployment("a") == ("b", False, "a")
+    # a second task that also failed on "a" must not skip "b"
+    assert await manager.switch_deployment("a") == ("b", False, "a")
+    assert manager.get_current_deployment() == "b"
+
+    assert await manager.switch_deployment("b") == ("c", False, "b")
+    assert await manager.switch_deployment("c") == ("a", True, "c")
+
+
+@pytest.mark.asyncio
+async def test_parallel_rate_limited_calls_advance_the_shared_index_once(monkeypatch):
+    manager = DeploymentManager(["a", "b", "c"])
+    monkeypatch.setattr(llm, "deployment_manager", manager)
+    used = []
+
+    class _Model:
+        def __init__(self, deployment):
+            self.deployment = deployment
+
+        async def ainvoke(self, _data):
+            await asyncio.sleep(0)  # let the other task start on the same deployment
+            used.append(self.deployment)
+            if self.deployment == "a":
+                raise Exception("429 rate limit hit")
+            return f"ok:{self.deployment}"
+
+    results = await asyncio.gather(
+        invoke_model_with_rate_limit_retry(_Model, "p1"),
+        invoke_model_with_rate_limit_retry(_Model, "p2"),
+    )
+
+    assert results == ["ok:b", "ok:b"]
+    assert "c" not in used
+    assert manager.get_current_deployment() == "b"
 
 
 # ── get_chat_model ────────────────────────────────────────────────────────────
@@ -360,65 +398,6 @@ def test_get_today_str_format():
     today = get_today_str()
     assert len(today) == 10
     assert today == datetime.now().strftime("%Y-%m-%d")
-
-
-def test_remove_up_to_last_ai_message_keeps_seed_and_last_ai():
-    seed = HumanMessage(content="seed")
-    first_ai = AIMessage(content="first ai")
-    human = HumanMessage(content="human")
-    last_ai = AIMessage(content="last ai")
-    messages = [seed, first_ai, human, last_ai]
-
-    result = remove_up_to_last_ai_message(messages)
-
-    assert result == [seed, last_ai]
-    assert result[0] is seed
-    assert result[1] is last_ai
-
-
-def test_remove_up_to_last_ai_message_without_ai_is_unchanged():
-    messages = [HumanMessage(content="a"), HumanMessage(content="b")]
-    assert remove_up_to_last_ai_message(messages) == messages
-
-
-def test_remove_up_to_last_ai_message_only_ai_at_index_zero_is_unchanged():
-    messages = [AIMessage(content="only"), HumanMessage(content="h")]
-    assert remove_up_to_last_ai_message(messages) == messages
-
-
-def test_remove_up_to_last_ai_message_ai_at_index_one_keeps_tail():
-    seed = HumanMessage(content="seed")
-    ai = AIMessage(content="ai")
-    tail = HumanMessage(content="tail")
-    messages = [seed, ai, tail]
-    # Only messages *before* the last AI message are dropped, so the seed plus
-    # everything from that AI message onwards is retained.
-    result = remove_up_to_last_ai_message(messages)
-    assert result == [seed, ai, tail]
-    assert result[0] is seed
-
-
-def test_is_token_limit_exceeded():
-    assert is_token_limit_exceeded(Exception("maximum token limit reached"), "m") is True
-    assert is_token_limit_exceeded(Exception("Context Length exceeded"), "m") is True
-    assert is_token_limit_exceeded(Exception("unrelated failure"), "m") is False
-
-
-@pytest.mark.parametrize(
-    "model_name,expected",
-    [
-        (None, 8192),
-        ("", 8192),
-        ("gpt-5-mini-2", 128000),
-        ("gpt-5.4-mini", 128000),
-        ("gpt-4o", 128000),
-        ("gpt-4o-mini", 128000),
-        ("gpt-3.5-turbo", 8192),
-        ("claude-3-sonnet", 8192),
-    ],
-)
-def test_get_model_token_limit(model_name, expected):
-    assert get_model_token_limit(model_name) == expected
 
 
 def test_think_tool_returns_reflection_string():

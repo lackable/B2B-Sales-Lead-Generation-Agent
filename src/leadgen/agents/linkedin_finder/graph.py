@@ -1,10 +1,9 @@
 """LangGraph nodes and graph construction for the LinkedIn Finder agent."""
 
-import asyncio
 import json
 import os
-import re
 import time
+import uuid
 from typing import Literal
 import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -35,6 +34,7 @@ from leadgen.core.llm import (
 )
 from leadgen.core.memory import get_checkpointer
 from leadgen.core.telemetry import log_print
+from leadgen.core.telemetry.redact import scrub_secrets
 
 
 def _emit(event_type: str, data: dict, component: str = "agents.linkedin_finder.graph", level: str = "info") -> None:
@@ -116,6 +116,12 @@ async def serp_search(state: AgentState, config: RunnableConfig) -> dict:
 
     if not api_key:
         log_print(f"[Company: {company_name}] ⚠️ SERPAPI_API_KEY not configured in environment. Skipping SerpAPI execution.")
+        _emit("node_exit", {
+            "node_name": "serp_search",
+            "step_num": 2,
+            "duration_ms": int((time.time() - t0) * 1000),
+            "output_summary": {"skipped": "SERPAPI_API_KEY not configured"},
+        })
         return {"serp_raw_response": {}, "ai_overview": "SerpAPI API Key not configured."}
 
     log_print(f"[Company: {company_name}] 🔧 Executing SerpAPI query: '{query}'")
@@ -163,11 +169,19 @@ async def serp_search(state: AgentState, config: RunnableConfig) -> dict:
         }
 
     except Exception as e:
-        _emit("tool_error", {"tool_name": "serp_search", "company": company_name, "error": str(e)}, level="warning")
-        log_print(f"[Company: {company_name}] ❌ SerpAPI call failed: {e}")
+        # the request URL (with api_key=...) is quoted in httpx error messages
+        err_text = scrub_secrets(str(e))
+        _emit("tool_error", {"tool_name": "serp_search", "company": company_name, "error": err_text}, level="warning")
+        _emit("node_exit", {
+            "node_name": "serp_search",
+            "step_num": 2,
+            "duration_ms": int((time.time() - t0) * 1000),
+            "error": err_text,
+        })
+        log_print(f"[Company: {company_name}] ❌ SerpAPI call failed: {err_text}")
         return {
             "serp_raw_response": {},
-            "ai_overview": f"SerpAPI Error: {str(e)}"
+            "ai_overview": f"SerpAPI Error: {err_text}"
         }
 
 
@@ -177,7 +191,7 @@ async def execute_tool_safely(tool, args, config, company_name: str = "Unknown C
         try:
             return await tool.ainvoke(args, config)
         except Exception as e:
-            err_str = str(e)
+            err_str = scrub_secrets(str(e))
             err_lower = err_str.lower()
             is_connection_error = any(kw in err_lower for kw in [
                 "remoteprotocolerror", "server disconnected", "connection", "closed", 
@@ -197,37 +211,15 @@ async def execute_tool_safely(tool, args, config, company_name: str = "Unknown C
                         log_print(f"[Company: {company_name}] 🚀 Retrying '{tool_name}' instantly with fresh connection...")
                         return await tool.ainvoke(args, config)
                 except Exception as re_err:
-                    log_print(f"[Company: {company_name}] ⚠️ Instant reconnect attempt failed: {re_err}")
+                    log_print(f"[Company: {company_name}] ⚠️ Instant reconnect attempt failed: {scrub_secrets(str(re_err))}")
             else:
-                if attempt == max_retries or not is_connection_error:
-                    log_print(f"[Company: {company_name}] ❌ Tool '{tool_name}' failed on attempt {attempt}: {err_str}")
-                    return f"Error executing tool: {err_str}"
-                await asyncio.sleep(0.1 * attempt)
+                log_print(f"[Company: {company_name}] ❌ Tool '{tool_name}' failed on attempt {attempt}: {err_str}")
+                return f"Error executing tool: {err_str}"
+    return f"Error executing tool: '{tool_name}' was not run (max_retries={max_retries})"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Node 3: Research Loop Node (Conditional Self-Loop)
 # ──────────────────────────────────────────────────────────────────────────────
-def _parse_decision_makers_from_text(text: str) -> list[dict]:
-    """Helper to extract decision maker candidate JSON structures from LLM/Tool output text."""
-    extracted = []
-    # Search for JSON blocks in output
-    matches = re.findall(r"```json\s*(.*?)\s*```", text, re.DOTALL)
-    for match in matches:
-        try:
-            data = json.loads(match)
-            if isinstance(data, list):
-                extracted.extend(data)
-            elif isinstance(data, dict):
-                if "decision_makers" in data and isinstance(data["decision_makers"], list):
-                    extracted.extend(data["decision_makers"])
-                else:
-                    extracted.append(data)
-        except Exception:
-            pass
-
-    return extracted
-
-
 async def research_loop(state: AgentState, config: RunnableConfig) -> Command[Literal["research_loop", "output_node"]]:
     t0 = time.time()
     company_name = state.get("company_name", "") or "Unknown Company"
@@ -267,7 +259,8 @@ async def research_loop(state: AgentState, config: RunnableConfig) -> Command[Li
     try:
         tools = await get_bright_data_tools()
     except Exception as e:
-        log_print(f"[Company: {company_name}] ❌ Could not load BrightData tools: {e}")
+        log_print(f"[Company: {company_name}] ❌ Could not load BrightData tools: {scrub_secrets(str(e))}")
+        _emit("node_exit", {"node_name": "research_loop", "step_num": 3, "company": company_name, "exit_reason": "tools_unavailable", "duration_ms": int((time.time() - t0) * 1000)})
         return Command(goto="output_node")
 
     tools_by_name = {tool.name: tool for tool in tools}
@@ -294,11 +287,9 @@ async def research_loop(state: AgentState, config: RunnableConfig) -> Command[Li
         max_decision_makers=app_config.MAX_DECISION_MAKERS
     )
 
-    model = get_chat_model().bind_tools(tools)
-
     log_print(f"[Company: {company_name}] 🔵 Selecting BrightData scraping action...")
     llm_response = await invoke_model_with_rate_limit_retry(
-        model, 
+        lambda dep: get_chat_model(dep).bind_tools(tools),
         [SystemMessage(content=system_prompt), HumanMessage(content="Select and call the best BrightData scraping tool to find decision makers or missing LinkedIn URLs.")]
     )
 
@@ -307,7 +298,6 @@ async def research_loop(state: AgentState, config: RunnableConfig) -> Command[Li
     if not tool_calls:
         log_print(f"[Company: {company_name}] ⚠️ LLM returned no tool call. Evaluating exit decision...")
         # Evaluate if exit needed
-        decision_model = get_chat_model().with_structured_output(ResearchLoopDecision)
         decision_prompt = LOOP_DECISION_PROMPT.format(
             company_name=company_name,
             location=location,
@@ -318,13 +308,17 @@ async def research_loop(state: AgentState, config: RunnableConfig) -> Command[Li
             tool_output_preview="No tool executed in last step.",
             date=get_today_str()
         )
-        decision = await invoke_model_with_rate_limit_retry(decision_model, [HumanMessage(content=decision_prompt)])
+        decision = await invoke_model_with_rate_limit_retry(
+            lambda dep: get_chat_model(dep).with_structured_output(ResearchLoopDecision),
+            [HumanMessage(content=decision_prompt)],
+        )
         log_print(f"[Company: {company_name}] 🧠 Status: {decision.status} | Reason: {decision.reasoning}")
-        
+
+        _emit("node_exit", {"node_name": "research_loop", "step_num": 3, "company": company_name, "exit_reason": "no_tool_call", "duration_ms": int((time.time() - t0) * 1000)})
         if decision.status == "NOT_NEEDED":
             return Command(goto="output_node")
-        else:
-            return Command(goto="research_loop")
+        # No tool ran, but the attempt still counts against the budget so the loop is bounded.
+        return Command(goto="research_loop", update={"scrape_calls_used": scrape_calls_used + 1})
 
     # Select the first tool call
     target_tool_call = tool_calls[0]
@@ -344,6 +338,7 @@ async def research_loop(state: AgentState, config: RunnableConfig) -> Command[Li
             "reasoning": "Attempted forbidden LinkedIn profile scraping.",
             "decision": "NEEDED"
         }
+        _emit("node_exit", {"node_name": "research_loop", "step_num": 3, "company": company_name, "exit_reason": "blocked_profile_scrape", "duration_ms": int((time.time() - t0) * 1000)})
         return Command(
             goto="research_loop",
             update={
@@ -353,7 +348,10 @@ async def research_loop(state: AgentState, config: RunnableConfig) -> Command[Li
         )
 
     log_print(f"[Company: {company_name}] 🔧 BrightData Tool: {tool_name} | Args: {tool_args}")
+    # The frontend pairs tool_start/tool_end by callback_run_id (LangChain callbacks supply it; this call is hand-emitted).
+    tool_run_id = str(uuid.uuid4())
     _emit("tool_start", {
+        "callback_run_id": tool_run_id,
         "tool_name": tool_name,
         "company": company_name,
         "args_preview": str(tool_args)[:200],
@@ -368,6 +366,7 @@ async def research_loop(state: AgentState, config: RunnableConfig) -> Command[Li
         tool_res = await execute_tool_safely(selected_tool, tool_args, config, company_name=company_name)
         tool_output_str = truncate_tool_output(tool_res)
         _emit("tool_end", {
+            "callback_run_id": tool_run_id,
             "tool_name": tool_name,
             "company": company_name,
             "output_chars": len(tool_output_str),
@@ -376,7 +375,7 @@ async def research_loop(state: AgentState, config: RunnableConfig) -> Command[Li
         log_print(f"[Company: {company_name}] ✅ BrightData tool execution completed ({len(tool_output_str)} chars)")
     else:
         tool_output_str = f"Error: Tool '{tool_name}' not found."
-        _emit("tool_error", {"tool_name": tool_name, "error": tool_output_str, "company": company_name}, level="warning")
+        _emit("tool_error", {"callback_run_id": tool_run_id, "tool_name": tool_name, "error": tool_output_str, "company": company_name}, level="warning")
         log_print(f"[Company: {company_name}] ❌ {tool_output_str}")
 
     new_scrape_calls_used = scrape_calls_used + 1
@@ -397,8 +396,10 @@ async def research_loop(state: AgentState, config: RunnableConfig) -> Command[Li
     
     extracted_dms = []
     try:
-        extractor_model = get_chat_model().with_structured_output(DecisionMakerList)
-        extraction_res = await invoke_model_with_rate_limit_retry(extractor_model, [HumanMessage(content=extraction_prompt)])
+        extraction_res = await invoke_model_with_rate_limit_retry(
+            lambda dep: get_chat_model(dep).with_structured_output(DecisionMakerList),
+            [HumanMessage(content=extraction_prompt)],
+        )
         for dm in extraction_res.decision_makers:
             extracted_dms.append({
                 "name": dm.name,
@@ -425,7 +426,6 @@ async def research_loop(state: AgentState, config: RunnableConfig) -> Command[Li
 
     # LLM Node Evaluation: NEEDED vs NOT_NEEDED
     combined_dms = decision_makers + new_unique_dms
-    decision_model = get_chat_model().with_structured_output(ResearchLoopDecision)
     decision_prompt = LOOP_DECISION_PROMPT.format(
         company_name=company_name,
         location=location,
@@ -437,7 +437,10 @@ async def research_loop(state: AgentState, config: RunnableConfig) -> Command[Li
         date=get_today_str()
     )
 
-    decision_res = await invoke_model_with_rate_limit_retry(decision_model, [HumanMessage(content=decision_prompt)])
+    decision_res = await invoke_model_with_rate_limit_retry(
+        lambda dep: get_chat_model(dep).with_structured_output(ResearchLoopDecision),
+        [HumanMessage(content=decision_prompt)],
+    )
     log_print(f"[Company: {company_name}] 🧠 Loop Verdict: {decision_res.status} | Rationale: {decision_res.reasoning}")
 
     memory_entry = {
@@ -510,7 +513,7 @@ async def output_node(state: AgentState, config: RunnableConfig) -> dict:
     company_website = state.get("company_website", "")
     company_linkedin = state.get("company_linkedin", "")
     location = state.get("location", "")
-    session_id = state.get("session_id", "default_session")
+    session_id = state.get("session_id") or "default_session"
     decision_makers = state.get("decision_makers", []) or []
 
     # Final Deduplication & Clean-up
@@ -522,7 +525,7 @@ async def output_node(state: AgentState, config: RunnableConfig) -> dict:
             seen_urls.add(url)
             cleaned_dms.append(dm)
 
-    
+
 
     log_print(f"[Company: {company_name}] 📊 Exporting {len(cleaned_dms)} decision makers to Excel...")
     excel_path = export_contacts_excel(
@@ -578,9 +581,9 @@ async def output_node(state: AgentState, config: RunnableConfig) -> dict:
 # LangGraph Builder Construction
 # ──────────────────────────────────────────────────────────────────────────────
 contact_finder_builder = StateGraph(
-    AgentState, 
-    input=AgentInputState, 
-    config_schema=Configuration
+    AgentState,
+    input_schema=AgentInputState,
+    context_schema=Configuration,
 )
 
 contact_finder_builder.add_node("llm_query_generator", llm_query_generator)

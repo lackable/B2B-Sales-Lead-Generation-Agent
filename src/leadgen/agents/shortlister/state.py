@@ -20,16 +20,6 @@ class ScreenerQuery(BaseModel):
     location: Optional[str] = Field(default="India", description="Location or country string requested by user")
     limit: int = Field(default=60, description="Number of results to retrieve from TradingView (default 60)")
 
-class ConductResearch(BaseModel):
-    """Call this tool to conduct search for a company's official LinkedIn profile."""
-    company_name: str = Field(description="Official name of the candidate company (REQUIRED).")
-    website: str = Field(description="Official website URL or domain of the candidate company (REQUIRED).")
-    description: Optional[str] = Field(default=None, description="Company business summary or description if available.")
-    research_topic: str = Field(description="Detailed verification task description for the researcher sub-agent.")
-
-class ResearchComplete(BaseModel):
-    """Call this tool to indicate that the research/verification is complete."""
-
 class CompanyRecord(TypedDict):
     ticker: str
     name: str
@@ -79,15 +69,6 @@ class ShortlisterState(MessagesState):
     raw_notes: Annotated[list[str], override_reducer] = []
     notes: Annotated[list[str], override_reducer] = []
     final_report: str = ""
-
-class SupervisorState(TypedDict):
-    """State for the supervisor node in the verification subgraph."""
-    supervisor_messages: Annotated[list[MessageLikeRepresentation], override_reducer]
-    research_brief: str
-    notes: Annotated[list[str], override_reducer]
-    research_iterations: int
-    raw_notes: Annotated[list[str], override_reducer]
-    shortlisted_companies: list[dict]
 
 class ResearcherState(TypedDict):
     """State for individual researchers verifying candidates."""

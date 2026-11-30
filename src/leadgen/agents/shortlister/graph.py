@@ -32,7 +32,7 @@ from leadgen.core.llm import (
 from leadgen.core.memory import get_checkpointer
 
 
-def _emit(event_type: str, data: dict, component: str = "agents.shortlister.graph", level: str = "info") -> None:
+def _emit(event_type: str, data: dict, component: str = "graph.shortlister", level: str = "info") -> None:
     """Emit a structured event if the logger is available; silently no-op otherwise."""
     try:
         from leadgen.core.telemetry.registry import emit_event
@@ -77,6 +77,8 @@ async def query_formulator(state: ShortlisterState, config: RunnableConfig) -> C
         )
 
     query_res: ScreenerQuery = await invoke_model_with_rate_limit_retry(model_fn, [HumanMessage(content=prompt)])
+    query_res.market = "india"  # India (NSE/BSE) only, whatever the model answered
+    query_res.location = "India"  # also the LinkedIn Finder search location
 
     _emit("node_exit", {
         "node_name": "query_formulator",
@@ -137,8 +139,9 @@ async def screener_fetch(state: ShortlisterState, config: RunnableConfig) -> Com
     try:
         from tradingview_screener import Query, col
 
-        market = (query_res.market or "india").lower()
-        limit = query_res.limit or 60
+        configurable = Configuration.from_runnable_config(config)
+        market = configurable.screener_market.lower()
+        limit = query_res.limit or configurable.screener_limit
 
         print(f"📡 [{get_now_str()}] [API Query]: Connecting to TradingView scanner for market='{market}', limit={limit}...")
         print(f"   Filters -> Sector: '{query_res.sector}' | Industry: '{query_res.industry}'")
@@ -160,6 +163,8 @@ async def screener_fetch(state: ShortlisterState, config: RunnableConfig) -> Com
             where_conditions.append(col('net_income_ttm').between(query_res.profit_min, query_res.profit_max))
         elif query_res.profit_min is not None:
             where_conditions.append(col('net_income_ttm') >= query_res.profit_min)
+        elif query_res.profit_max is not None:
+            where_conditions.append(col('net_income_ttm') <= query_res.profit_max)
 
         if where_conditions:
             q = q.where(*where_conditions)
@@ -293,7 +298,7 @@ async def enrich_single_company(company: dict, sem: asyncio.Semaphore) -> dict:
                 pass
 
         if ticker_str and (not website or str(website).strip().lower() in ("not found", "none", "", "nan")):
-            fb_site = fallback_financedatabase_website(ticker_str)
+            fb_site = await asyncio.to_thread(fallback_financedatabase_website, ticker_str)
             if fb_site:
                 website = fb_site
                 source_used = "financedatabase fallback"
@@ -448,7 +453,7 @@ async def cleaner(state: ShortlisterState, config: RunnableConfig) -> Command[Li
     print("\n🏆 [Top Shortlisted Candidates]:")
     for rank, comp in enumerate(top_n, 1):
         rev = f"{comp.get('revenue_ttm', 0):,.0f}" if comp.get('revenue_ttm') else "N/A"
-        print(f"   #{rank:02d} {comp.get('name'):<30} | Revenue: {rev:<18} | Website: {comp.get('website')}")
+        print(f"   #{rank:02d} {comp.get('name') or 'N/A':<30} | Revenue: {rev:<18} | Website: {comp.get('website')}")
 
     _emit("node_exit", {
         "node_name": "cleaner",
@@ -542,13 +547,11 @@ async def _search_company_linkedin_impl(comp: dict, config: RunnableConfig, sem:
                 notes = res.get("raw_notes", []) or []
                 combined = output_text + "\n" + "\n".join([str(n) for n in notes])
 
-                urls = re.findall(r'https?://(?:www\.)?linkedin\.com/company/[a-zA-Z0-9\-_%]+', combined, re.IGNORECASE)
+                urls = re.findall(r'https?://(?:[a-zA-Z0-9-]+\.)*linkedin\.com/company/[a-zA-Z0-9\-_%]+', combined, re.IGNORECASE)
                 if urls:
                     found_url = urls[0].rstrip('./,;')
                     if "confirmed: no" not in combined.lower() and "unverified" not in combined.lower() and "not found" not in combined.lower():
                         is_confirmed = True
-                elif "confirmed: yes" in combined.lower() or "verified linkedin" in combined.lower():
-                    is_confirmed = True
 
                 comp_copy["linkedin_verified"] = found_url
                 comp_copy["linkedin_confirmed"] = is_confirmed
@@ -712,7 +715,7 @@ async def linkedin_verifier(state: ShortlisterState, config: RunnableConfig) -> 
     print(f"\n🔍 [{get_now_str()}] [Final Parallel Agent Loop Results Summary]:", flush=True)
     for idx, comp in enumerate(verified_companies, 1):
         status = "CONFIRMED ✅" if comp.get("linkedin_confirmed") else "UNVERIFIED ⚠️"
-        print(f"   {idx:02d}. {comp.get('name'):<28} | LinkedIn: {comp.get('linkedin_verified')} [{status}]", flush=True)
+        print(f"   {idx:02d}. {comp.get('name') or 'N/A':<28} | LinkedIn: {comp.get('linkedin_verified')} [{status}]", flush=True)
 
     _emit("node_exit", {
         "node_name": "linkedin_verifier",
@@ -752,7 +755,7 @@ async def excel_exporter_node(state: ShortlisterState, config: RunnableConfig) -
 
     verified_companies = state.get("verified_companies", [])
     query_info = state.get("screener_query")
-    query_dict = query_info.dict() if hasattr(query_info, "dict") else {}
+    query_dict = query_info.model_dump() if hasattr(query_info, "model_dump") else {}
     session_id = config.get("configurable", {}).get("thread_id", "session")
 
     _emit("progress", {
@@ -762,6 +765,14 @@ async def excel_exporter_node(state: ShortlisterState, config: RunnableConfig) -
     })
 
     save_res = save_all(verified_companies, screener_query=query_dict, session_id=session_id)
+    if "error" in save_res:
+        _emit("node_exit", {
+            "node_name": "excel_exporter_node",
+            "step_num": 6,
+            "duration_ms": int((time.time() - t0) * 1000),
+            "error": save_res["error"],
+        }, level="error")
+        raise RuntimeError(f"Report export failed: {save_res['error']}")
     excel_path = save_res.get('excel', '')
 
     print(f"\n📁 [{get_now_str()}] [Export Summary]:")

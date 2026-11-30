@@ -14,7 +14,22 @@ from leadgen.core.telemetry import registry
 from leadgen.core.telemetry.callbacks import PipelineLogger, log_print
 
 _TIMESTAMP = r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]"
-_ENCODING = tiktoken.get_encoding("cl100k_base")
+
+
+class _WordEncoding:
+    """Offline stand-in for a tiktoken encoding (the real one downloads its vocabulary on first use)."""
+
+    def encode(self, text):
+        return re.findall(r"\w+|[^\w\s]", text)
+
+
+_ENCODING = _WordEncoding()
+
+
+@pytest.fixture(autouse=True)
+def _offline_tiktoken(monkeypatch):
+    monkeypatch.setattr(tiktoken, "get_encoding", lambda name: _ENCODING)
+    monkeypatch.setattr(tiktoken, "encoding_for_model", lambda name: _ENCODING)
 
 
 class CapturingLogger:
@@ -180,6 +195,30 @@ def test_on_llm_end_falls_back_to_calculated_output_tokens(pipeline_logger, capt
     assert capture.events[-1]["data"]["calculated_output_tokens"] == expected
 
 
+def test_on_llm_end_tolerates_null_completion_tokens_details(pipeline_logger, capture):
+    response = LLMResult(
+        generations=[[Generation(text="hi")]],
+        llm_output={"token_usage": {"prompt_tokens": 3, "completion_tokens": 2, "completion_tokens_details": None}},
+    )
+
+    pipeline_logger.on_llm_end(response, run_id=uuid4())
+
+    assert capture.events[-1]["data"]["reasoning_tokens_api"] == 0
+
+
+def test_on_llm_end_reports_reasoning_tokens_from_the_completion_details(pipeline_logger, capture):
+    response = LLMResult(
+        generations=[[Generation(text="hi")]],
+        llm_output={
+            "token_usage": {"completion_tokens": 40, "completion_tokens_details": {"reasoning_tokens": 25}}
+        },
+    )
+
+    pipeline_logger.on_llm_end(response, run_id=uuid4())
+
+    assert capture.events[-1]["data"]["reasoning_tokens_api"] == 25
+
+
 def test_on_llm_end_without_start_has_no_latency(pipeline_logger, capture):
     run_id = uuid4()
     response = LLMResult(generations=[[Generation(text="x")]], llm_output=None)
@@ -212,6 +251,45 @@ def test_on_llm_end_truncates_long_response(pipeline_logger, capture):
     preview = capture.events[-1]["data"]["response_preview"]
     assert preview == "y" * 1000 + "..."
     assert len(preview) == 1003
+
+
+def test_on_llm_start_falls_back_to_the_default_encoding_for_unknown_models(pipeline_logger, monkeypatch):
+    # model-name lookup failures must fall back to the default encoding instead of raising
+    def unknown_model(name):
+        raise KeyError(name)
+
+    monkeypatch.setattr(tiktoken, "encoding_for_model", unknown_model)
+    run_id = uuid4()
+
+    pipeline_logger.on_llm_start({}, ["hello world"], run_id=run_id, invocation_params={"model_name": "mystery-model"})
+
+    assert pipeline_logger.run_input_tokens[run_id] == 2
+
+
+# ── PipelineLogger: event routing ────────────────────────────────────────────
+
+
+def test_events_fall_back_to_the_log_store_when_no_logger_is_registered(pipeline_logger, monkeypatch):
+    registry.register_logger(None)
+    written = []
+    monkeypatch.setattr(pipeline_logger.log_store, "write_event", lambda event_type, data: written.append(event_type))
+
+    pipeline_logger.on_chain_end({}, run_id=uuid4())
+
+    assert written == ["chain_end"]
+
+
+def test_events_fall_back_to_the_log_store_when_emitting_raises(pipeline_logger, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("logger down")
+
+    monkeypatch.setattr(registry, "emit_event", boom)
+    written = []
+    monkeypatch.setattr(pipeline_logger.log_store, "write_event", lambda event_type, data: written.append(event_type))
+
+    pipeline_logger.on_chain_end({}, run_id=uuid4())
+
+    assert written == ["chain_end"]
 
 
 # ── PipelineLogger: tool callbacks ───────────────────────────────────────────

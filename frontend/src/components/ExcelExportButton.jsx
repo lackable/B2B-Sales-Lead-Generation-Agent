@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import API from '../api';
+import { apiFetch } from '../lib/http';
 
 /**
  * ExcelExportButton — triggers GET /export/consolidated, streams the .xlsx
- * as a browser download, and saves a copy server-side in output/exports/.
+ * as a browser download, and saves a copy server-side in var/exports/.
  *
  * No props required — the backend reads all data from its own state
  * (shortlister companies, extracted location, DMs, email store).
@@ -19,7 +19,7 @@ export default function ExcelExportButton() {
     setDone(false);
 
     try {
-      const res = await fetch(`${API}/export/consolidated`);
+      const res = await apiFetch('/export/consolidated');
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));

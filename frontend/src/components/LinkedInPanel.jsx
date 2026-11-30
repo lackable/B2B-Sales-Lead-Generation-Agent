@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import API from '../api';
+import { apiFetch } from '../lib/http';
 import TimerBadge from './TimerBadge';
 
 /**
@@ -20,7 +21,7 @@ export default function LinkedInPanel({ companies, onRun, disabled, status }) {
   // Fetch generated LinkedIn Excel reports
   const fetchReports = useCallback(async () => {
     try {
-      const res = await fetch(`${API}/linkedin/files`);
+      const res = await apiFetch('/linkedin/files');
       if (!res.ok) return;
       const data = await res.json();
       setReports(data.files ?? []);
@@ -237,17 +238,31 @@ function CompanyRow({ index, company, checked, disabled, status, reports, onTogg
   );
 }
 
+/**
+ * Rebuilds the backend's report naming (core/exporters/contacts.py and the
+ * in-process subgraph in agents/shortlister/graph.py) so a company only ever
+ * matches its own workbook. Session ids always start with "session-":
+ *   contacts_<safe>_session-<...>.xlsx    CLI run
+ *   contacts_<safe>_default_session.xlsx  legacy
+ *   contacts_session-<...>-<short>.xlsx   subgraph, when the session id already ends
+ *                                         with the name (<short> = alphanumerics, max 15)
+ */
 function findMatchingReport(company, reports) {
   if (!reports || reports.length === 0) return null;
-  const nameClean = (company.company_name || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-  const tickerClean = (company.ticker || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  const name = company.company_name || '';
+  const safe = (name.match(/[\p{L}\p{N} _-]/gu) || []).join('').trim().replace(/ /g, '_') || 'Company';
+  const short = name.replace(/[^a-zA-Z0-9]/g, '').slice(0, 15) || 'company';
+  const prefix = `contacts_${safe}_`.toLowerCase();
+  const suffix = `-${short}.xlsx`.toLowerCase();
 
-  for (const r of reports) {
-    const fileClean = r.filename.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-    if (nameClean && nameClean.length > 2 && fileClean.includes(nameClean)) return r;
-    if (tickerClean && tickerClean.length > 2 && fileClean.includes(tickerClean)) return r;
-  }
-  return null;
+  return reports.find((r) => {
+    const file = r.filename.toLowerCase();
+    return (
+      file.startsWith(`${prefix}session-`) ||
+      file === `${prefix}default_session.xlsx` ||
+      (file.startsWith('contacts_session-') && file.endsWith(suffix))
+    );
+  }) ?? null;
 }
 
 function truncate(str, max) {

@@ -20,7 +20,7 @@ class Configuration(BaseModel):
         cls, config: Optional[RunnableConfig] = None
     ) -> "Configuration":
         """Create a Configuration instance from a RunnableConfig."""
-        configurable = config.get("configurable", {}) if config else {}
+        configurable = (config.get("configurable") or {}) if config else {}
         field_names = list(cls.model_fields.keys())
         values: dict[str, Any] = {
             field_name: configurable.get(field_name)

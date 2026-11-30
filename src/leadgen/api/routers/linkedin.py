@@ -1,5 +1,6 @@
 """LinkedIn Finder endpoints: /linkedin/*"""
 
+import asyncio
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
@@ -10,7 +11,7 @@ from leadgen import config
 from leadgen.api.parsers import get_all_decision_makers
 from leadgen.api.runner import make_sse_generator, run_linkedin_bg
 from leadgen.api.schemas import LinkedInRequest
-from leadgen.api.state import linkedin_state
+from leadgen.api.state import linkedin_state, shortlister_state
 
 router = APIRouter(tags=["linkedin"])
 
@@ -21,9 +22,13 @@ XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.s
 async def run_linkedin(req: LinkedInRequest, background_tasks: BackgroundTasks):
     if linkedin_state.status == "running":
         raise HTTPException(409, "LinkedIn Finder is already running")
+    # The LinkedIn step belongs to the shortlister run on screen (finished or still running).
+    run_id = shortlister_state.run_id
+    if run_id is None:
+        raise HTTPException(409, "Run the shortlister first: LinkedIn results are saved under its run.")
     linkedin_state.reset()
     companies_dicts = [c.model_dump() for c in req.companies]
-    background_tasks.add_task(run_linkedin_bg, companies_dicts, req.concurrency)
+    background_tasks.add_task(run_linkedin_bg, companies_dicts, run_id, req.concurrency)
     return {"status": "started", "concurrency": req.concurrency}
 
 
@@ -69,7 +74,7 @@ async def linkedin_download_file(filename: str):
     """Download a specific company Excel report."""
     safe_name = Path(filename).name
     file_path = config.LINKEDIN_OUTPUT_DIR / safe_name
-    if not file_path.exists() or not file_path.is_file():
+    if file_path.suffix.lower() != ".xlsx" or not file_path.is_file():
         raise HTTPException(404, f"File '{safe_name}' not found")
     return FileResponse(str(file_path), media_type=XLSX_MEDIA_TYPE, filename=safe_name)
 
@@ -77,5 +82,5 @@ async def linkedin_download_file(filename: str):
 @router.get("/linkedin/decision-makers")
 async def get_decision_makers():
     """Retrieve all parsed decision makers across all companies processed so far."""
-    dms = get_all_decision_makers()
+    dms = await asyncio.to_thread(get_all_decision_makers)
     return {"decision_makers": dms, "total": len(dms)}

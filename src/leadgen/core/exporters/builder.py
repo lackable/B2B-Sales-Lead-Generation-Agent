@@ -3,12 +3,11 @@ Export Builder — Consolidated Excel Export Generator
 =====================================================
 Builds a 2-sheet .xlsx:
   Sheet 1 — "Company Overview"   : one row per shortlisted company
-  Hidden  — "_dm_data"           : raw DM table (data source for PivotTable)
-  Sheet 2 — "Decision Makers"    : native Excel PivotTable (fallback: styled grouped table)
+  Hidden  — "_dm_data"           : raw DM table
+  Sheet 2 — "Decision Makers"    : styled, collapsible grouped table
 """
 
 import io
-from datetime import datetime
 from itertools import groupby
 from typing import Dict, List, Tuple
 
@@ -36,8 +35,6 @@ HDR_ALIGN  = Alignment(horizontal="center", vertical="center", wrap_text=True)
 LINK_FONT  = Font(color="1D4ED8", underline="single", name="Calibri", size=10)
 BODY_FONT  = Font(name="Calibri", size=10)
 BOLD_FONT  = Font(bold=True, name="Calibri", size=10)
-TITLE_FONT = Font(bold=True, size=13, name="Calibri", color="1E3A5F")
-META_FONT  = Font(italic=True, size=9,  name="Calibri", color="6B7280")
 
 S1_ALT_FILLS = [
     PatternFill("solid", fgColor="EFF6FF"),
@@ -72,6 +69,11 @@ def _hyperlink_cell(cell, url: str):
         pass
 
 
+def _company_key(dm: dict) -> str:
+    """Case- and whitespace-insensitive company name used to sort and group decision makers."""
+    return (dm.get("company_name") or "").strip().lower()
+
+
 # ── Main Public Entry Point ────────────────────────────────────────────────────
 
 def build_export_xlsx(
@@ -83,9 +85,9 @@ def build_export_xlsx(
     """
     Build and return the consolidated export workbook as raw bytes.
 
-    :param companies:    List of company dicts (from shortlister_state.companies)
+    :param companies:    List of company dicts (built from the database by the exports router)
     :param location:     Extracted query location string  (e.g. "India")
-    :param dms:          List of DM dicts (from _get_all_decision_makers())
+    :param dms:          List of DM dicts (built from the database by the exports router)
     :param email_store:  {(company_name_lower, dm_name_lower): email_str}
     :returns:            .xlsx bytes ready to be served or written to disk
     """
@@ -95,16 +97,14 @@ def build_export_xlsx(
     _build_company_overview_sheet(wb, companies, location)
 
     # ── Hidden data sheet: _dm_data ───────────────────────────────────────────
-    dms_sorted = sorted(dms, key=lambda d: d.get("company_name", "").lower())
-    table_ref, last_data_row = _build_dm_data_sheet(wb, dms_sorted, email_store)
+    dms_sorted = sorted(dms, key=_company_key)
+    _build_dm_data_sheet(wb, dms_sorted, email_store)
 
     # ── Sheet 2: Decision Makers ───────────────────────────────────────────────
     ws2 = wb.create_sheet("Decision Makers")
     DM_HEADERS = ["Company Name", "Decision Maker Name", "Position", "Decision Maker LinkedIn", "Email", "Phone"]
 
-    # Always write the styled grouped table so all data rows are immediately visible in Excel
     _write_grouped_table(ws2, dms_sorted, DM_HEADERS, email_store)
-
 
     # ── Serialise ──────────────────────────────────────────────────────────────
     buf = io.BytesIO()
@@ -173,11 +173,8 @@ def _build_dm_data_sheet(
     wb: Workbook,
     dms_sorted: List[dict],
     email_store: Dict[Tuple[str, str], str],
-) -> Tuple[str, int]:
-    """
-    Write the hidden _dm_data sheet that serves as the PivotTable data source.
-    Returns (table_ref, last_data_row).
-    """
+):
+    """Write the hidden _dm_data sheet: the raw decision-maker table."""
     ws = wb.create_sheet("_dm_data")
     ws.sheet_state = "hidden"
 
@@ -186,8 +183,8 @@ def _build_dm_data_sheet(
         ws.cell(row=1, column=ci, value=h)
 
     for ri, dm in enumerate(dms_sorted, 2):
-        c_name = dm.get("company_name", "")
-        d_name = dm.get("name", "")
+        c_name = dm.get("company_name") or ""
+        d_name = dm.get("name") or ""
         key    = (c_name.strip().lower(), d_name.strip().lower())
         email  = email_store.get(key, "")
 
@@ -213,131 +210,8 @@ def _build_dm_data_sheet(
     t.tableStyleInfo = WsTableStyleInfo(name="TableStyleMedium9", showRowStripes=True)
     ws.add_table(t)
 
-    return table_ref, last_data_row
 
-
-# ── PivotTable Builder ─────────────────────────────────────────────────────────
-
-def _try_create_pivot(
-    wb: Workbook,
-    ws2,
-    dms_sorted: List[dict],
-    dm_headers: List[str],
-    table_ref: str,
-    last_data_row: int,
-    email_store: Dict[Tuple[str, str], str],
-) -> bool:
-    """
-    Attempt to build a native Excel PivotTable on ws2 backed by _dm_data.
-    All 6 fields are row fields (tabular layout) so the result looks like a
-    grouped report with Company Name as the outer row grouping.
-    Returns True on success, False on any failure.
-    """
-    try:
-        # openpyxl uses TableDefinition for the PivotTable and PivotField / RowColField
-        from openpyxl.pivot.table import (  # type: ignore
-            TableDefinition, PivotField, RowColField, PivotTableStyle, Location,
-        )
-        from openpyxl.pivot.cache import (  # type: ignore
-            CacheDefinition, CacheField, CacheSource, SharedItems, WorksheetSource,
-        )
-
-        # ── Collect column values for SharedItems ──────────────────────────────
-        col_vals: List[List[str]] = [[] for _ in range(6)]
-        for dm in dms_sorted:
-            c_name = dm.get("company_name", "")
-            d_name = dm.get("name", "")
-            key    = (c_name.strip().lower(), d_name.strip().lower())
-            email  = email_store.get(key, "")
-            dm_li = dm.get("linkedin_url") or dm.get("linkedin") or dm.get("profile_url") or dm.get("person_linkedin") or dm.get("dm_linkedin") or ""
-            col_vals[0].append(c_name)
-            col_vals[1].append(d_name)
-            col_vals[2].append(dm.get("position", "") or "")
-            col_vals[3].append(dm_li)
-            col_vals[4].append(email)
-            col_vals[5].append("")
-
-        # ── Build CacheFields with SharedItems ─────────────────────────────────
-        # SharedItems._fields must be a tuple (NestedSequence descriptor rejects lists)
-        try:
-            from openpyxl.pivot.cache import Text as _Text  # type: ignore
-            def _make_text_item(v: str):
-                return _Text(v=v)
-        except ImportError:
-            _make_text_item = None
-
-        cache_fields: List[CacheField] = []
-        for header, vals in zip(dm_headers, col_vals):
-            if _make_text_item is not None:
-                unique = tuple(dict.fromkeys(v for v in vals if v is not None))
-                si = SharedItems(_fields=tuple(_make_text_item(v) for v in unique))
-                cf = CacheField(name=header, sharedItems=si)
-            else:
-                cf = CacheField(name=header)
-            cache_fields.append(cf)
-
-        # ── Cache Definition ───────────────────────────────────────────────────
-        # cacheFields also uses NestedSequence, so set post-construction
-        ws_source  = WorksheetSource(sheet="_dm_data", ref=table_ref)
-        cache_src  = CacheSource(type="worksheet", worksheetSource=ws_source)
-        cache_def  = CacheDefinition(cacheSource=cache_src, invalid=False, saveData=True)
-        cache_def.cacheFields = cache_fields
-
-
-        # ── PivotTable (TableDefinition) ───────────────────────────────────────
-        # Build minimal first; set sequence attributes post-construction because
-        # openpyxl's NestedSequence descriptor rejects plain lists in __init__.
-        pt_ref = f"A3:{get_column_letter(6)}{last_data_row + 4}"
-        pt_loc = Location(ref=pt_ref, firstHeaderRow=1, firstDataRow=2, firstDataCol=0)
-
-        pt = TableDefinition(name="DMPivot", cacheId=1, dataCaption="Values", location=pt_loc)
-        pt.pivotFields = [
-            PivotField(axis="axisRow", compact=False, outline=False, showAll=False)
-            for _ in range(6)
-        ]
-        pt.rowFields          = [RowColField(x=i) for i in range(6)]
-        pt.compact            = False
-        pt.compactData        = False
-        pt.outline            = False
-        pt.outlineData        = False
-        pt.showDrill          = True
-        pt.pivotTableStyleInfo = PivotTableStyle(
-            name="PivotStyleLight16",
-            showRowHeaders=True,
-            showColHeaders=True,
-            showRowStripes=True,
-        )
-        pt.cache = cache_def
-
-
-        # Attach PivotTable to worksheet
-        ws2._pivots.append(pt)  # type: ignore[attr-defined]
-
-        # Title + meta row above the PivotTable area
-        ws2["A1"] = "Decision Makers — Grouped by Company"
-        ws2["A1"].font = TITLE_FONT
-        ws2["A2"] = (
-            f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}   |   "
-            "Tip: Right-click the PivotTable → Refresh to update data"
-        )
-        ws2["A2"].font = META_FONT
-
-        # Column widths for readability
-        for ci, w in enumerate([25, 22, 30, 35, 28, 15], 1):
-            ws2.column_dimensions[get_column_letter(ci)].width = w
-
-        return True
-
-    except Exception as exc:
-        print(
-            f"[EXPORT] PivotTable creation failed "
-            f"({type(exc).__name__}: {exc}). Using styled grouped table as fallback.",
-            flush=True,
-        )
-        return False
-
-
-# ── Fallback: Styled Grouped Table ────────────────────────────────────────────
+# ── Grouped Table ─────────────────────────────────────────────────────────────
 
 def _write_grouped_table(
     ws2,
@@ -376,13 +250,14 @@ def _write_grouped_table(
 
     current_row = 1
 
-    for company_name, group_iter in groupby(dms_sorted, key=lambda d: d.get("company_name", "")):
+    for _, group_iter in groupby(dms_sorted, key=_company_key):
         group_dms = list(group_iter)
+        company_name = group_dms[0].get("company_name") or ""
         comp_loc = group_dms[0].get("location", "") if group_dms else ""
 
         # ── COMPANY HEADER BANNER ─────────────────────────────────
         ws2.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=6)
-        hdr_cell = ws2.cell(row=current_row, column=1, value=f"  ▸ {company_name or 'Unknown Company'}  ({len(group_dms)} contacts)")
+        hdr_cell = ws2.cell(row=current_row, column=1, value=f"  ▸ {company_name.strip() or 'Unknown Company'}  ({len(group_dms)} contacts)")
         hdr_cell.font, hdr_cell.fill, hdr_cell.alignment = company_font, company_fill, ctr
         for c in range(1, 7):
             ws2.cell(row=current_row, column=c).fill = company_fill
@@ -399,7 +274,7 @@ def _write_grouped_table(
 
         # ── CONTACT ROWS ────────────────────────────────────────
         for idx, dm in enumerate(group_dms, 1):
-            d_name = dm.get("name", "")
+            d_name = dm.get("name") or ""
             key = (company_name.strip().lower(), d_name.strip().lower())
             email = email_store.get(key, "") or dm.get("email", "") or dm.get("hunter_email", "")
             linkedin = (
