@@ -1,5 +1,13 @@
 # Learnings
 
+## 2026-09-28 — The frontend did not build at HEAD: a deleted file was still imported [frontend, bug]
+
+- Type: bug
+- Finding: commit `9c408e5` ("Removed a few redundant code") deleted the root-level `agent-run-visualizer (2).jsx` (1300 lines) but left `frontend/src/App.jsx` importing it, so `npm run build` failed with `[UNRESOLVED_IMPORT]` from the very next commit onwards. Nothing in the repo builds the frontend — CI only runs pytest and ruff — so it went unnoticed.
+- Evidence: `git log --all --name-status -- "*visualizer*"` shows the file added in `f981452` and deleted in `9c408e5`; `npm run build` failed at HEAD with the unresolved import.
+- Implication: The component was restored from `f981452` and moved to `frontend/src/components/AgentRunVisualizer.jsx` (inside the Vite root, so no parent-relative import is needed). If the Live Visualizer tab is not wanted, delete the component, the tab in `pages/DashboardPage.jsx`, and the `useAgentTelemetry` wiring together — not the file alone.
+- Related: `frontend/src/App.jsx`, `frontend/src/pages/DashboardPage.jsx`, `.github/workflows/ci.yml` (does not build the frontend)
+
 ## 2026-09-26 — `str.lstrip("www.")` corrupts domains starting with "w" [api, bug]
 
 - Type: bug

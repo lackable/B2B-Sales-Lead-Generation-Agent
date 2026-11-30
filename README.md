@@ -76,6 +76,13 @@ The **B2B Sales Lead Generation Bot Suite** combines two autonomous **LangGraph 
 - Live stream console with color-coded log levels (INFO, WARN, ERROR, EVENT).
 - Filterable lead table with one-click export downloads.
 
+### 🔐 6. Local Authentication (`leadgen.auth` + `leadgen.db`)
+- Username/password accounts in local **SQLite** (`var/data/app.db`), migrated by Alembic on startup — no external identity provider, no cloud dependency.
+- **The first account you create becomes the administrator**; afterwards only admins create users, who receive a temporary password they must change at first sign-in.
+- Sessions are opaque tokens in an **HttpOnly, SameSite=Lax cookie**; only their sha256 is stored. Passwords are **argon2id**. Every API, SSE and WebSocket endpoint except `/health` and `/auth/*` requires a session.
+- A **recovery code** (100 bits, shown once) is issued at account creation and rotated whenever it is used, so a forgotten password can always be reset.
+- Failed logins are counted per account (lockout) and per client address (rate limit); every attempt is written to an `auth_events` audit log.
+
 ---
 
 ## 📁 Repository Structure
@@ -83,6 +90,7 @@ The **B2B Sales Lead Generation Bot Suite** combines two autonomous **LangGraph 
 ```
 B2B-Sales-Lead-Generation-Agent/
 ├── pyproject.toml                       # deps + ruff + pytest config (pip install -e .)
+├── alembic.ini                          # Alembic config for the auth database
 ├── Makefile                             # install / dev-api / dev-web / test / lint
 ├── docker-compose.yml                   # api + frontend
 ├── deploy/Dockerfile                    # API image (includes Chromium for Selenium)
@@ -91,6 +99,16 @@ B2B-Sales-Lead-Generation-Agent/
 │
 ├── src/leadgen/                         # the installable Python package
 │   ├── config.py                        # ONE settings module (loads the repo-root .env)
+│   ├── db/                              # persistence only (SQLAlchemy 2.0 + Alembic)
+│   │   ├── base.py, engine.py, session.py, migrate.py
+│   │   ├── models/                      # users, auth_sessions, auth_events
+│   │   ├── repositories/                # users, sessions, events queries
+│   │   └── migrations/versions/         # 0001_create_auth_tables.py
+│   ├── auth/                            # auth domain (no FastAPI routing, no SQL)
+│   │   ├── service.py                   # AuthService: setup, login, sessions, admin
+│   │   ├── passwords.py, recovery.py, tokens.py, rate_limit.py
+│   │   ├── dependencies.py, csrf.py, schemas.py, errors.py
+│   │   └── cli.py                       # python -m leadgen.auth <command>
 │   ├── core/
 │   │   ├── llm.py                       # ChatOpenAI factory, rate-limit fallback, token guards
 │   │   ├── memory.py                    # SQLite checkpointer factory
@@ -108,22 +126,33 @@ B2B-Sales-Lead-Generation-Agent/
 │   │   └── shortlister/                 # graph, verifier, state, prompts, ticker,
 │   │                                    #   scraping, cli, subgraphs/linkedin_finder
 │   └── api/
-│       ├── app.py                       # create_app: CORS, lifespan, routers
+│       ├── app.py                       # create_app: CORS, CSRF, routers, startup migration
 │       ├── state.py                     # AgentState, email store, WS client registry
 │       ├── runner.py                    # subprocess runners, log fan-out, SSE
 │       ├── parsers.py                   # Excel/URL/Hunter parsing helpers
 │       ├── schemas.py                   # Pydantic request models
 │       ├── visualizer_broker.py         # JSONL tailing → /ws/visualizer
-│       └── routers/                     # shortlister, linkedin, hunter, exports, ws, health
+│       └── routers/                     # auth, admin, shortlister, linkedin,
+│                                        #   hunter, exports, ws, health
 │
 ├── frontend/                            # Vite + React dashboard UI
+│   └── src/
+│       ├── App.jsx                      # router (public + guarded routes)
+│       ├── api.js                       # API base URL
+│       ├── lib/http.js                  # apiFetch/apiJson (credentials, 401 handling)
+│       ├── auth/                        # AuthContext, RequireAuth, RequireAdmin, authApi
+│       ├── pages/                       # Login, Setup, ResetPassword, ChangePassword,
+│       │                                #   Account, Dashboard, admin/UsersPage
+│       ├── components/                  # pipeline panels, AgentRunVisualizer,
+│       │                                #   auth/AuthCard, auth/RecoveryCodeDialog
+│       └── hooks/                       # useAgentTelemetry
 ├── scripts/
 │   ├── find_email.py                    # Hunter.io CLI
 │   ├── print_brightdata_tools.py        # inspect Bright Data MCP tool schemas
 │   └── pivot_export.py                  # filterable decision-maker export
 ├── tests/
-│   ├── conftest.py                      # hermetic fixtures (isolated var/, API singletons)
-│   ├── unit/                            # mirrors src/leadgen: core/, agents/, api/, scripts/
+│   ├── conftest.py                      # hermetic fixtures (isolated var/, auth DB, authed client)
+│   ├── unit/                            # mirrors src/leadgen: core/, agents/, api/, auth/, db/, scripts/
 │   └── integration/                     # API endpoint round-trip, telemetry integrity
 ├── docs/architecture/                   # solution flow diagrams
 ├── deploy/                              # Dockerfile
@@ -132,7 +161,7 @@ B2B-Sales-Lead-Generation-Agent/
     ├── runs/linkedin/                   # contacts_*.xlsx, agent_state_*.json
     ├── exports/                         # consolidated API exports
     ├── logs/                            # run_*.jsonl telemetry
-    └── data/                            # shortlister.db, linkedin.db
+    └── data/                            # app.db (auth), shortlister.db, linkedin.db
 ```
 
 **Code and data are fully separated:** nothing is written into the source tree at runtime.
@@ -176,6 +205,12 @@ Vite frontend reads `VITE_*` variables from the same file.
    | `SERPAPI_API_KEY` | LinkedIn Finder agent | Yes |
    | `LOG_LEVEL`, `LOG_DIR` | `leadgen.core.telemetry` | Optional (defaults `INFO`, `var/logs`) |
    | `CENTRAL_LOG_URL`, `CENTRAL_LOG_BATCH_SIZE`, `CENTRAL_LOG_FLUSH_INTERVAL_S` | `leadgen.core.telemetry.handlers` | Optional |
+   | `APP_DB_URL` | `leadgen.db` (auth database; default `<VAR_DIR>/data/app.db`) | Optional |
+   | `DB_AUTO_MIGRATE` | `leadgen.api.app` lifespan (runs `alembic upgrade head` on startup) | Optional (default `true`) |
+   | `SESSION_COOKIE_NAME`, `SESSION_TTL_HOURS`, `SESSION_IDLE_MINUTES` | `leadgen.auth` + `leadgen.api.routers.auth` | Optional |
+   | `COOKIE_SECURE` | cookie flags — set to `true` when serving over HTTPS | Optional (default `false`) |
+   | `CORS_ALLOWED_ORIGINS` | `leadgen.api.app` CORS + `leadgen.auth.csrf` (comma-separated) | Optional (default `http://localhost:5173`) |
+   | `AUTH_MAX_FAILED_LOGINS`, `AUTH_LOCKOUT_MINUTES`, `PASSWORD_MIN_LENGTH` | `leadgen.auth.service` / `leadgen.auth.passwords` | Optional |
    | `VITE_API_BASE_URL` | `frontend/src/api.js` | Optional (default `http://localhost:8000`) |
 
    Accepted fallback aliases: `HUNTER_KEY` / `API_KEY` for `HUNTER_API_KEY`,
@@ -224,6 +259,24 @@ docker compose up --build
 ```
 
 `var/` is mounted into the api container so reports, exports and telemetry survive restarts.
+
+### First run — create the administrator
+
+The first page the dashboard shows is the setup screen, because the auth database starts
+empty. Choose a username and a password (12+ characters), then **store the recovery code
+that is displayed** — it is shown exactly once and is the only way back in if the password
+is forgotten. That account is the administrator: the **Admin** link in the header creates
+further users, and their temporary passwords must be changed at first sign-in (which issues
+each user a private recovery code).
+
+Prefer the terminal? The same thing without the UI:
+
+```bash
+python -m leadgen.auth create-admin <username>   # migrates, then prints a temporary password + recovery code
+python -m leadgen.auth list-users
+python -m leadgen.auth reset-password <username> # new temporary password + recovery code
+python -m leadgen.auth disable-user <username>   # deactivate and revoke every session
+```
 
 ### Common Make targets
 
@@ -277,8 +330,24 @@ python scripts/pivot_export.py --input var/runs/shortlister/report_consolidated_
 
 ## 📡 API Reference Overview
 
+Every endpoint below except `/health` and `/auth/*` requires a session cookie and answers
+`401 {"detail": "Authentication required."}` without one. The dashboard sends it
+automatically (`apiFetch` → `credentials: 'include'`).
+
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
+| `GET` | `/auth/setup-status` | `{needs_setup}` — true while no account exists (public) |
+| `POST` | `/auth/setup` | Create the first (admin) account; returns the recovery code (public, one-shot) |
+| `POST` | `/auth/login` | Username + password → session cookie (public) |
+| `POST` | `/auth/logout` | Revoke the current session |
+| `GET` | `/auth/me` | Current user, including `must_change_password` |
+| `POST` | `/auth/password/change` | Change the password; revokes other sessions, issues a code on a forced change |
+| `POST` | `/auth/password/reset` | Recovery code + new password; rotates the code, revokes all sessions (public) |
+| `POST` | `/auth/recovery-code/regenerate` | New recovery code after password confirmation |
+| `GET` | `/admin/users` | List users (admin) |
+| `POST` | `/admin/users` | Create a user with a temporary password (admin) |
+| `PATCH` | `/admin/users/{id}` | Enable/disable an account or change its role (admin) |
+| `POST` | `/admin/users/{id}/revoke-sessions` | Force an account to sign out everywhere (admin) |
 | `POST` | `/shortlister/run` | Launch the Shortlister Agent with an ICP query |
 | `GET` | `/shortlister/stream` | SSE stream of the Shortlister run log |
 | `GET` | `/shortlister/status` | Status, parsed companies and latest report path |
@@ -316,6 +385,15 @@ CI (`.github/workflows/ci.yml`) runs both on every push and pull request.
 
 ## 🛡️ Security & Privacy Best Practices
 
+- **Local Authentication**: accounts live in `var/data/app.db` (gitignored). Passwords are
+  hashed with argon2id, session cookies are `HttpOnly` + `SameSite=Lax`, and only the sha256
+  of a session token is stored. Successful and failed sign-ins are recorded in `auth_events`.
+  Actions that need a clean slate (lost password) use the single-use recovery code.
+- **Deploying beyond localhost**: serve the dashboard and the API from **one origin** behind a
+  reverse proxy and set `COOKIE_SECURE=true` (adds the `Secure` cookie flag). Set
+  `CORS_ALLOWED_ORIGINS` to that origin — unsafe requests are rejected unless their `Origin`
+  matches, and `SameSite=Lax` cookies are not sent cross-site. Keep `APP_DB_URL` on a
+  filesystem the API user owns: it holds the credential hashes.
 - **Never Commit `.env` Files**: `.env` files contain active API keys and are listed in `.gitignore`. Always use the root `.env.example` template for deployment.
 - **Redaction**: All logging handlers use `leadgen/core/telemetry/redact.py` to scrub tokens, bearer authorization headers, and API keys before broadcasting to WebSockets.
 - **Data Protection**: Ensure lead generation activities strictly follow applicable local data privacy laws (GDPR, CAN-SPAM, CCPA).

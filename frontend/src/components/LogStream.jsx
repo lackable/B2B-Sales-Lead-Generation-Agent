@@ -22,7 +22,8 @@ export default function LogStream({ url, active, onDone, label }) {
     setLines([]);
     setStreamStatus('connecting');
 
-    const es = new EventSource(url);
+    // withCredentials sends the session cookie, which the SSE endpoint requires.
+    const es = new EventSource(url, { withCredentials: true });
     esRef.current = es;
 
     es.addEventListener('log', (e) => {

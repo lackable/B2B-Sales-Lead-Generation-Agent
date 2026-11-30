@@ -1,5 +1,15 @@
 # Decisions
 
+## ADR-2026-09-28-1 — Local session auth: SQLite + argon2id + HttpOnly cookie [auth, security]
+
+- Status: accepted
+- Context: The API had no authentication at all, yet it starts agent subprocesses, reads uploaded workbooks and spends paid API credits. It is a single-operator tool that runs on a laptop or one small server, with the React dashboard on a different port (5173 vs 8000) during development.
+- Decision: Every API/WebSocket/SSE endpoint except `/health` and `/auth/*` requires a session. Sessions are opaque random tokens in an **HttpOnly cookie**; only their sha256 is stored, in SQLite (`var/data/app.db`) via SQLAlchemy 2.0 + Alembic. Passwords are **argon2id** (`argon2-cffi`, rehashed on login when parameters change). Usernames are case-insensitive (NFKC + casefold in a separate unique column). The **first account created becomes the admin**; afterwards only admins create users, and those users get a temporary password with `must_change_password`. Recovery uses a **100-bit Crockford-base32 code**, issued at account creation, stored hashed, rotated on use — the only way back in when the password is lost. Origin checks (CSRF) cover unsafe methods and the WebSocket handshake. `auth` and `db` are separate packages: `auth` imports `db`, never the reverse.
+- Alternatives: (a) HTTP Basic — rejected: no session lifetime, no lockout, credentials on every request; (b) JWT in localStorage — rejected: XSS-readable, and revocation needs a store anyway, so an opaque token is simpler; (c) an external identity provider — rejected: the tool must run offline/single-tenant with no operator-side setup; (d) bcrypt — rejected: argon2id is the current recommendation and `argon2-cffi` exposes parameter-change detection; (e) hard-deleting users — rejected: audit trail and FK logs matter, so accounts are disabled instead.
+- Rationale: SQLite + Alembic keeps deployment to one file while leaving a portable path to Postgres; a cookie with `SameSite=Lax` plus an Origin check gives CSRF protection without a token API; storing only token hashes means a database leak does not hand over live sessions.
+- Consequences: **Contract change** — every previously anonymous endpoint now answers `401 {"detail": "Authentication required."}`; the frontend must send credentials on every call (all requests go through `frontend/src/lib/http.js`) and `EventSource` needs `withCredentials`. `allow_origins=["*"]` was incompatible with credentialed CORS and is replaced by `CORS_ALLOWED_ORIGINS` (default `http://localhost:5173`). Deployment must serve the dashboard and API from one origin behind a proxy with `COOKIE_SECURE=true`; the localhost dev pair is same-site, so `SameSite=Lax` works without TLS.
+- Related: `src/leadgen/auth/**`, `src/leadgen/db/**`, `src/leadgen/api/routers/{auth,admin}.py`, `frontend/src/auth/**`, plan `docs/plans/AUTH_PLAN.md`
+
 ## ADR-2026-09-26-5 — Behavior-preserving restructure: document bugs, do not fix them [process, structure]
 
 - Status: accepted

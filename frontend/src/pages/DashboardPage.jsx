@@ -9,7 +9,7 @@ import LinkedInPanel from '../components/LinkedInPanel';
 import DecisionMakersPanel from '../components/DecisionMakersPanel';
 import TimerBadge from '../components/TimerBadge';
 import useAgentTelemetry from '../hooks/useAgentTelemetry';
-import AgentRunVisualizer from '../../agent-run-visualizer (2).jsx';
+import AgentRunVisualizer from '../components/AgentRunVisualizer';
 
 /**
  * DashboardPage — root component orchestrating the two-phase pipeline:

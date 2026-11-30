@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import API from '../api';
+import { apiFetch } from '../lib/http';
 import TimerBadge from './TimerBadge';
 
 /**
@@ -20,7 +21,7 @@ export default function LinkedInPanel({ companies, onRun, disabled, status }) {
   // Fetch generated LinkedIn Excel reports
   const fetchReports = useCallback(async () => {
     try {
-      const res = await fetch(`${API}/linkedin/files`);
+      const res = await apiFetch('/linkedin/files');
       if (!res.ok) return;
       const data = await res.json();
       setReports(data.files ?? []);

@@ -6,7 +6,7 @@ import RecoveryCodeDialog from '../../components/auth/RecoveryCodeDialog';
 
 /** UsersPage — administrator-only user management. */
 export default function UsersPage() {
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, signOut } = useAuth();
   const [users, setUsers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -104,6 +104,9 @@ export default function UsersPage() {
             <span className="header-username">{currentUser?.username}</span>
             <Link className="header-nav-link" to="/">Dashboard</Link>
             <Link className="header-nav-link" to="/account">Account</Link>
+            <button id="btn-logout" type="button" className="btn btn-ghost" onClick={signOut}>
+              Logout
+            </button>
           </div>
         </div>
       </header>
