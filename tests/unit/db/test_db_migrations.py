@@ -9,7 +9,10 @@ from leadgen import config
 from leadgen.db import engine as db_engine
 from leadgen.db import migrate
 
-EXPECTED_TABLES = ["alembic_version", "auth_events", "auth_sessions", "users"]
+EXPECTED_TABLES = [
+    "alembic_version", "auth_events", "auth_sessions", "companies", "contacts",
+    "run_results", "runs", "users",
+]
 
 
 def _db_path():
