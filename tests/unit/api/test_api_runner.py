@@ -392,6 +392,35 @@ async def test_run_linkedin_bg_database_save_failure_fails_the_step(api_state_re
 
 
 @pytest.mark.asyncio
+async def test_parallel_steps_keep_the_run_running_until_both_finish(isolated_var, api_state_reset, monkeypatch, db_run):
+    async def fake_stream(state, cmd, cwd, stdin_input=None, prefix=None, env_overrides=None):
+        assert env_overrides == {"PIPELINE_RUN_ID": "run-1"}  # LinkedIn results attach to the running run
+        return 0
+
+    async def fake_location(query):
+        return "India"
+
+    monkeypatch.setattr(runner, "stream_subprocess", fake_stream)
+    monkeypatch.setattr(runner, "extract_location_from_query", fake_location)
+    monkeypatch.setattr(runner.visualizer_broker, "mark_process_done", AsyncMock())
+
+    # The LinkedIn step finishes while the shortlister run is still going.
+    shortlister_state.run_id, shortlister_state.status = "run-1", "running"
+    await run_linkedin_bg([_company("Acme")], db_run.run_id, concurrency=1)
+    assert linkedin_state.status == "done"
+    assert _run_row() == ("running", None)
+
+    # Then the shortlister finishes; and the other way round, the LinkedIn step outlives it.
+    linkedin_state.run_id, linkedin_state.status = "run-1", "running"
+    await run_shortlister_bg("query", db_run.run_id)
+    assert _run_row() == ("running", None)
+
+    linkedin_state.status = "idle"
+    await run_shortlister_bg("query", db_run.run_id)
+    assert _run_row() == ("done", None)
+
+
+@pytest.mark.asyncio
 async def test_run_linkedin_bg_respects_concurrency_semaphore(api_state_reset, monkeypatch, db_run):
     active = 0
     max_active = 0

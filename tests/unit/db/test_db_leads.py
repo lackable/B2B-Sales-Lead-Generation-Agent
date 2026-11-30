@@ -101,6 +101,16 @@ def test_run_lifecycle(db_session, run):
     assert db_session.get(Run, "session-1").error == "boom"
 
 
+def test_a_run_error_is_kept_when_another_step_finishes_later(db_session, run):
+    repo.runs.set_status(db_session, "session-1", status="error", error="shortlister failed")
+    repo.runs.set_status(db_session, "session-1", status="done")
+    repo.runs.set_status(db_session, "session-1", status="running")
+    assert (run.status, run.error) == ("error", "shortlister failed")
+
+    repo.runs.set_status(db_session, "session-1", status="error", error="LinkedIn step failed")
+    assert (run.status, run.error) == ("error", "shortlister failed | LinkedIn step failed")
+
+
 def test_act_as_run_owner_sets_the_actor_and_rejects_unknown_runs(db_session, run):
     repo.runs.act_as_owner(db_session, "session-1")
     assert current_actor(db_session) == run.user_id

@@ -21,12 +21,19 @@ def create(db: Session, *, run_id: str, user_id: str, query: str) -> Run:
 
 
 def set_status(db: Session, run_id: str, *, status: str, error: Optional[str] = None) -> None:
-    """Move a run to ``running`` / ``done`` / ``error``. Unknown ids are ignored."""
+    """Move a run to ``running`` / ``done`` / ``error``. Unknown ids are ignored.
+
+    The shortlister and its LinkedIn step report on the same run, so an error stays: a later
+    ``done`` or ``running`` from the other step does not replace it, and a second error is appended.
+    """
     run = db.get(Run, run_id)
-    if run is not None:
-        run.status = status
-        run.error = error
-        db.flush()
+    if run is None or (run.status == "error" and status != "error"):
+        return
+    if status == "error" and run.status == "error" and run.error and error:
+        error = f"{run.error} | {error}"
+    run.status = status
+    run.error = error
+    db.flush()
 
 
 def act_as_owner(db: Session, run_id: str) -> None:

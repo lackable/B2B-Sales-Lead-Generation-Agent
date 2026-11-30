@@ -167,7 +167,14 @@ def _write_run_status(run_id: str, status: str, error: Optional[str]) -> None:
 
 
 async def save_run_status(run_id: str, status: str, error: Optional[str]) -> None:
-    """Mirror the in-memory status onto the run's row (off the event loop; SQLite may wait on a lock)."""
+    """Mirror the in-memory status onto the run's row (off the event loop; SQLite may wait on a lock).
+
+    The shortlister and its LinkedIn step can run in parallel on one run: a step that finishes
+    ``done`` first leaves the run ``running`` until the other step finishes too.
+    """
+    steps = (shortlister_state, linkedin_state)
+    if status == "done" and any(step.status == "running" and step.run_id == run_id for step in steps):
+        status = "running"
     try:
         await asyncio.to_thread(_write_run_status, run_id, status, error)
     except SQLAlchemyError as exc:
@@ -218,6 +225,7 @@ async def run_linkedin_bg(companies: list, run_id: str, concurrency: int = 10) -
     """Run the LinkedIn Finder per company; results are saved under the shortlister's ``run_id``."""
     state = linkedin_state
     state.status = "running"
+    state.run_id = run_id
     await save_run_status(run_id, "running", None)
     state.error = None
     state.total_count = len(companies)

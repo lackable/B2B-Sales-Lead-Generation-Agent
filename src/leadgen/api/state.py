@@ -17,7 +17,7 @@ class AgentState:
 
     def __init__(self):
         self.status: str = "idle"           # idle | running | done | error
-        self.run_id: Optional[str] = None   # the runs row the dashboard shows (shortlister only)
+        self.run_id: Optional[str] = None   # the runs row this agent's current run reports to
         self.log_queues: List[asyncio.Queue] = []
         self.log_buffer: List[str] = []     # replay buffer for reconnecting clients
         self.last_excel: Optional[str] = None
