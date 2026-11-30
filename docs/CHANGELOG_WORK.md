@@ -7,7 +7,7 @@
 - Changed: `src/leadgen/db/{base.py,models/*,repositories/*,migrations/versions/0002_audit_columns.py,migrations/versions/0003_create_runs_and_leads_tables.py}`; `src/leadgen/auth/{service.py,dependencies.py,errors.py}`; `src/leadgen/agents/persistence.py` (new), `src/leadgen/agents/{shortlister,linkedin_finder}/cli.py`; `src/leadgen/api/{runner.py,state.py}`, `src/leadgen/api/routers/{shortlister,linkedin,hunter,exports}.py`; `src/leadgen/core/exporters/builder.py` (docstring); tests under `tests/unit/{db,auth,api,agents}` and `tests/integration/test_api_endpoints.py`, `tests/conftest.py`; docs.
 - Implementation: see ADR-2026-11-30-1. Checkpoints were left alone at the user's request.
 - Why: leads and Hunter emails were only in Excel files and memory; failed saves and run ownership were invisible.
-- Verification: `.venv/bin/python -m pytest -q` — 842 passed, 2 failed (Windows-only event-loop tests that also fail on Linux at the base commit); `-m ruff check .` — passed; migration upgrade tested on a database holding 0001 data; export company rows proven equal to the old Excel round trip.
+- Verification: `.venv/bin/python -m pytest -q` — 849 passed, 2 failed (Windows-only event-loop tests that also fail on Linux at the base commit); `-m ruff check .` — passed; migration upgrade tested on a database holding 0001 data; export company rows proven equal to the old Excel round trip.
 - Follow-up: see `TASKS.md` (Next).
 - Commit: see `git log cloud-test..feat/runs-db`
 
