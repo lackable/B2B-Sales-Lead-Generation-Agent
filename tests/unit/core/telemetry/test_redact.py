@@ -1,6 +1,6 @@
 """Unit tests for leadgen.core.telemetry.redact."""
 
-from leadgen.core.telemetry.redact import redact
+from leadgen.core.telemetry.redact import redact, scrub_secrets
 
 
 def test_redact_replaces_sensitive_top_level_key():
@@ -38,6 +38,36 @@ def test_redact_leaves_non_sensitive_keys_untouched():
 def test_redact_passes_through_non_dict_and_non_list_values():
     for value in ("str", 3, 3.5, None, True):
         assert redact(value) == value
+
+
+def test_redact_keeps_token_counts_visible():
+    data = {"total_tokens": 5, "completion_tokens": 3, "calculated_input_tokens": 2, "token": "t"}
+    assert redact(data) == {"total_tokens": 5, "completion_tokens": 3, "calculated_input_tokens": 2, "token": "***"}
+
+
+# ── scrub_secrets ─────────────────────────────────────────────────────────────
+
+def test_scrub_secrets_masks_credential_query_values_in_urls():
+    text = (
+        "Client error '401' for url 'https://serpapi.com/search?q=acme&api_key=SECRET123&engine=google'"
+        " | https://api.hunter.io/v2/email-count?domain=a.com&API_KEY=HUNTERKEY"
+        " | https://mcp.brightdata.com/sse?token=BDTOKEN"
+    )
+    scrubbed = scrub_secrets(text)
+    for secret in ("SECRET123", "HUNTERKEY", "BDTOKEN"):
+        assert secret not in scrubbed
+    assert "q=acme&api_key=***&engine=google" in scrubbed
+    assert "token=***" in scrubbed
+
+
+def test_scrub_secrets_leaves_ordinary_text_alone():
+    text = "Found 3 contacts for Acme (total_tokens=120, monkey=banana)"
+    assert scrub_secrets(text) == text
+
+
+def test_scrub_secrets_passes_non_strings_through():
+    assert scrub_secrets(None) is None
+    assert scrub_secrets(42) == 42
     sentinel = object()
     assert redact(sentinel) is sentinel
 
