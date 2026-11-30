@@ -4,6 +4,7 @@ import os
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import BackgroundTasks, HTTPException
@@ -560,7 +561,9 @@ class TestHunterRoutes:
     @pytest.mark.asyncio
     async def test_find_email_delegates_to_hunter_with_stripped_input(self, monkeypatch):
         calls = []
-        payload = {"data": {"email": "jane@acme.com", "score": 95}}
+        saved = []
+        payload = {"data": {"email": "jane@acme.com", "score": 95, "verification": {"status": "valid"}}}
+        monkeypatch.setattr(hunter_router, "_save_emails", lambda user_id, found: saved.append((user_id, found)))
 
         def fake_find_email_by_linkedin(**kwargs):
             calls.append(kwargs)
@@ -577,7 +580,8 @@ class TestHunterRoutes:
             company="Acme Corp",
         )
 
-        assert await hunter_router.hunter_find_email(request) == payload
+        assert await hunter_router.hunter_find_email(request, SimpleNamespace(id="user-1")) == payload
+        assert saved == [("user-1", [("https://linkedin.com/in/janedoe", "acme.com", "jane@acme.com", "valid")])]
         assert calls == [
             {
                 "linkedin_input": "https://linkedin.com/in/janedoe",
@@ -632,12 +636,12 @@ class TestHunterRoutes:
         assert exc_info.value.status_code == 400
         assert exc_info.value.detail == "email must not be empty"
 
+        # The response is unchanged for the dashboard; find-email / smart-enrich already saved the email.
         stored = await hunter_router.store_email(
             StoreEmailRequest(company_name="  Acme Corp ", dm_name=" Jane Doe ", email=" jane@acme.com ")
         )
 
         assert stored == {"stored": True, "key": "  Acme Corp  /  Jane Doe "}
-        assert api_state._email_store == {("acme corp", "jane doe"): "jane@acme.com"}
 
     @pytest.mark.asyncio
     async def test_smart_enrich_groups_skips_caps_and_reports_metadata(self, monkeypatch, api_state_reset):
@@ -665,6 +669,8 @@ class TestHunterRoutes:
 
         monkeypatch.setattr(hunter_router, "hunter_email_count", fake_email_count)
         monkeypatch.setattr(hunter_router, "find_email_by_linkedin", fake_find_email_by_linkedin)
+        saved = []
+        monkeypatch.setattr(hunter_router, "_save_emails", lambda user_id, found: saved.append((user_id, found)))
 
         request = HunterSmartEnrichRequest(
             decision_makers=[
@@ -740,7 +746,7 @@ class TestHunterRoutes:
             ]
         )
 
-        result = await hunter_router.hunter_smart_enrich(request)
+        result = await hunter_router.hunter_smart_enrich(request, SimpleNamespace(id="user-1"))
 
         assert [entry["id"] for entry in result["enriched"]] == ["dm-1", "dm-2", "dm-5", "dm-6", "dm-7"]
         assert result["enriched"][0] == {
@@ -753,6 +759,12 @@ class TestHunterRoutes:
         assert result["skipped_companies"] == ["Zero Co"]
         assert result["stopped_at_cap_companies"] == ["Cap Co"]
         assert result["total_emails_found"] == 5
+        # every found email is saved once, in one batch, as the signed-in user
+        assert len(saved) == 1 and saved[0][0] == "user-1"
+        assert [email for _, _, email, _ in saved[0][1]] == [
+            entry["email"] for entry in result["enriched"]
+        ]
+        assert saved[0][1][0] == ("https://linkedin.com/in/janedoe", "https://acme.com", "jane@acme.com", None)
 
 
 # ──────────────────────────────────────────────────────────────────────────────

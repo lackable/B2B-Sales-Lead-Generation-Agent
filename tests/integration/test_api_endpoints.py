@@ -6,7 +6,7 @@ import pytest
 from openpyxl import Workbook
 
 from leadgen import config
-from leadgen.api.state import _email_store, linkedin_state, shortlister_state
+from leadgen.api.state import linkedin_state, shortlister_state
 
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -262,7 +262,6 @@ def test_hunter_store_email_lowercases_key(authed_client):
 
     assert resp.status_code == 200
     assert resp.json() == {"stored": True, "key": "Acme Ltd / Jane Doe"}
-    assert _email_store[("acme ltd", "jane doe")] == "Jane@Acme.com"
 
 
 def test_hunter_store_email_blank_rejected(authed_client):
@@ -271,7 +270,6 @@ def test_hunter_store_email_blank_rejected(authed_client):
         "company_name": "Acme Ltd", "dm_name": "Jane Doe", "email": "   ",
     })
     assert resp.status_code == 400
-    assert _email_store == {}
 
 
 def test_hunter_email_count_endpoint(authed_client, monkeypatch):
@@ -284,6 +282,89 @@ def test_hunter_email_count_endpoint(authed_client, monkeypatch):
 
     assert resp.status_code == 200
     assert resp.json() == {"domain": "acme.com", "count": 5}
+
+
+def _contact_in_db():
+    """The admin's run with one company (acme.com) and one contact, as the agents would save it."""
+    from leadgen.db import repositories as repo
+    from leadgen.db.models import User
+    from leadgen.db.session import session_scope
+
+    with session_scope() as db:
+        admin = db.query(User).one()
+        repo.runs.create(db, run_id="session-1", user_id=admin.id, query="q")
+        repo.leads.save_shortlister_results(db, "session-1", [{
+            "name": "Acme", "website": "https://www.acme.com",
+            "decision_makers": [{"name": "Jane Doe", "linkedin_url": "https://www.linkedin.com/in/jane/"}],
+        }])
+        return admin.id
+
+
+def _saved_contact():
+    from leadgen.db.models import Contact
+    from leadgen.db.session import session_scope
+
+    with session_scope() as db:
+        contact = db.query(Contact).one()
+        return contact.email, contact.email_verification_status, contact.updated_by
+
+
+def test_hunter_find_email_saves_the_email_and_verification_on_the_contact(authed_client, monkeypatch):
+    from leadgen.api.routers import hunter as hunter_router
+
+    admin_id = _contact_in_db()
+    payload = {"data": {"email": "jane@acme.com", "score": 95, "verification": {"status": "valid"}}}
+    monkeypatch.setattr(hunter_router, "find_email_by_linkedin", lambda **kwargs: payload)
+
+    resp = authed_client.post(
+        "/hunter/find-email", json={"linkedin_url": "https://linkedin.com/in/jane", "domain": "acme.com"}
+    )
+
+    assert resp.status_code == 200
+    assert resp.json() == payload
+    assert _saved_contact() == ("jane@acme.com", "valid", admin_id)
+
+
+def test_hunter_find_email_still_returns_the_email_when_saving_fails(authed_client, monkeypatch, capsys):
+    from sqlalchemy.exc import OperationalError
+
+    from leadgen.api.routers import hunter as hunter_router
+
+    _contact_in_db()
+    payload = {"data": {"email": "jane@acme.com", "verification": {"status": "valid"}}}
+    monkeypatch.setattr(hunter_router, "find_email_by_linkedin", lambda **kwargs: payload)
+
+    def locked(*args, **kwargs):
+        raise OperationalError("UPDATE contacts", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(hunter_router.repo.leads, "record_email", locked)
+
+    resp = authed_client.post("/hunter/find-email", json={"linkedin_url": "https://linkedin.com/in/jane"})
+
+    assert resp.status_code == 200
+    assert resp.json() == payload
+    assert "[ERROR] Hunter found 1 email(s) but they could not be saved to the database" in capsys.readouterr().out
+    assert _saved_contact()[0] is None
+
+
+def test_hunter_smart_enrich_saves_found_emails(authed_client, monkeypatch):
+    from leadgen.api.routers import hunter as hunter_router
+
+    _contact_in_db()
+    monkeypatch.setattr(hunter_router, "hunter_email_count", lambda domain: 3)
+    monkeypatch.setattr(
+        hunter_router, "find_email_by_linkedin",
+        lambda **kwargs: {"data": {"email": "jane@acme.com", "verification": {"status": "accept_all"}}},
+    )
+
+    resp = authed_client.post("/hunter/smart-enrich", json={"decision_makers": [{
+        "id": "dm-1", "name": "Jane Doe", "linkedin_url": "https://linkedin.com/in/jane",
+        "company_name": "Acme", "company_website": "https://acme.com",
+    }]})
+
+    assert resp.status_code == 200
+    assert resp.json()["total_emails_found"] == 1
+    assert _saved_contact()[:2] == ("jane@acme.com", "accept_all")
 
 
 def test_hunter_find_email_returns_payload(authed_client, monkeypatch):
