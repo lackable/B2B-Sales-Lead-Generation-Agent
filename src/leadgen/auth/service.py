@@ -27,7 +27,7 @@ from leadgen.auth.errors import (
     ValidationFailed,
 )
 from leadgen.db import repositories as repo
-from leadgen.db.base import utcnow
+from leadgen.db.base import set_actor, utcnow
 from leadgen.db.models import ROLE_ADMIN, ROLE_USER, ROLES, User
 from leadgen.db.models.auth_session import AuthSession
 
@@ -140,6 +140,7 @@ class AuthService:
             self.db.rollback()
             raise UsernameTaken("That username is already taken.") from exc
 
+        set_actor(self.db, user.id)
         repo.events.record(self.db, event_type="setup_completed", user_id=user.id, **self._context_fields(ctx))
         grant = self._issue_session(user, ctx)
         self.db.commit()
@@ -178,6 +179,7 @@ class AuthService:
         if not user.is_active:
             raise AccountDisabled("This account has been disabled.")
 
+        set_actor(self.db, user.id)
         if passwords.needs_rehash(user.password_hash):
             user.password_hash = passwords.hash_password(password)
         user.failed_login_attempts = 0
@@ -299,6 +301,7 @@ class AuthService:
         if not user.is_active:
             raise AccountDisabled("This account has been disabled.")
 
+        set_actor(self.db, user.id)
         passwords.validate_password(new_password, username=user.username)
         user.password_hash = passwords.hash_password(new_password)
         user.password_changed_at = utcnow()

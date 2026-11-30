@@ -6,10 +6,10 @@ from typing import Optional
 from sqlalchemy import DateTime, ForeignKey, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from leadgen.db.base import Base, new_uuid, utcnow
+from leadgen.db.base import AuditMixin, Base, new_uuid, utcnow
 
 
-class AuthSession(Base):
+class AuthSession(Base, AuditMixin):
     """A login session. Only the sha256 of the cookie token is ever stored."""
 
     __tablename__ = "auth_sessions"
@@ -19,7 +19,6 @@ class AuthSession(Base):
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)

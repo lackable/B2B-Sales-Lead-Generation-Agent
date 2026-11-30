@@ -572,3 +572,31 @@ def test_validate_username_trims_and_rejects():
     for bad in ("ab", "a" * 33, "no spaces", "emoji✨", ""):
         with pytest.raises(ValidationFailed):
             validate_username(bad)
+
+
+# ── updated_by: who made the change ───────────────────────────────────────────
+
+def test_login_records_the_user_as_updated_by_only_after_the_password_matched(service):
+    admin = _setup(service).user
+    other = service.create_user(username="bob", ctx=CTX).user
+    service.db.info.clear()
+
+    with pytest.raises(InvalidCredentials):
+        service.login("bob", "wrong-password-123", CTX)
+    assert other.updated_by is None
+    assert _events(service, "login_failure")[-1].updated_by is None
+
+    service.login(USERNAME, PASSWORD, CTX)
+    assert admin.updated_by == admin.id
+    assert _sessions(service, admin.id)[-1].updated_by == admin.id
+    assert _events(service, "login_success")[-1].updated_by == admin.id
+
+
+def test_reset_password_records_the_user_as_updated_by(service):
+    result = _setup(service)
+    service.db.info.clear()
+
+    service.reset_password(USERNAME, result.recovery_code, NEW_PASSWORD, CTX)
+
+    assert result.user.updated_by == result.user.id
+    assert _events(service, "password_reset")[-1].updated_by == result.user.id

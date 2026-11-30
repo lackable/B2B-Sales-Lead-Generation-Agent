@@ -6,14 +6,14 @@ from typing import Optional
 from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, Text, false, true
 from sqlalchemy.orm import Mapped, mapped_column
 
-from leadgen.db.base import Base, TimestampMixin, new_uuid
+from leadgen.db.base import AuditMixin, Base, new_uuid
 
 ROLE_ADMIN = "admin"
 ROLE_USER = "user"
 ROLES = (ROLE_ADMIN, ROLE_USER)
 
 
-class User(Base, TimestampMixin):
+class User(Base, AuditMixin):
     """An account. Users are disabled (``is_active``), never hard-deleted."""
 
     __tablename__ = "users"

@@ -6,7 +6,7 @@ from typing import Optional
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session
 
-from leadgen.db.base import utcnow
+from leadgen.db.base import current_actor, utcnow
 from leadgen.db.models.auth_session import AuthSession
 
 
@@ -54,12 +54,15 @@ def revoke_all_for_user(
     except_session_id: Optional[str] = None,
     when: Optional[datetime] = None,
 ) -> int:
-    """Revoke every live session of a user; returns how many rows changed."""
+    """Revoke every live session of a user; returns how many rows changed.
+
+    A bulk UPDATE skips the ORM flush hook, so ``updated_by`` is set here (``updated_at`` via onupdate).
+    """
     now = when or utcnow()
     stmt = (
         update(AuthSession)
         .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
-        .values(revoked_at=now, revoked_reason=reason)
+        .values(revoked_at=now, revoked_reason=reason, updated_by=current_actor(db))
     )
     if except_session_id is not None:
         stmt = stmt.where(AuthSession.id != except_session_id)

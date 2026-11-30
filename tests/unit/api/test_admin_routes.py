@@ -1,10 +1,13 @@
 """HTTP behaviour of ``/admin/users/*``: authorization and the user lifecycle."""
 
 import pytest
+from sqlalchemy import select
 from starlette.testclient import TestClient
 
 from leadgen.api.app import app
-from leadgen.db.models import ROLE_USER
+from leadgen.db import repositories as repo
+from leadgen.db.models import ROLE_USER, AuthEvent
+from leadgen.db.session import session_scope
 
 ADMIN_USERNAME = "AdminUser"
 ADMIN_PASSWORD = "correct-horse-battery"
@@ -187,3 +190,15 @@ def test_revoke_sessions_for_an_unknown_user_is_404(admin_client):
     response = admin_client.post("/admin/users/missing-id/revoke-sessions")
 
     assert response.status_code == 404
+
+
+def test_admin_changes_are_recorded_with_the_admin_as_updated_by(admin_client):
+    admin_id = admin_client.get("/auth/me").json()["id"]
+    created = _create(admin_client, "audited").json()
+    admin_client.patch(f"/admin/users/{created['user']['id']}", json={"is_active": False})
+
+    with session_scope() as db:
+        member = repo.users.get_by_id(db, created["user"]["id"])
+        disabled = db.scalars(select(AuthEvent).where(AuthEvent.event_type == "user_disabled")).one()
+        assert member.updated_by == admin_id
+        assert disabled.updated_by == admin_id
