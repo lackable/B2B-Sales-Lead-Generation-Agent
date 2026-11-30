@@ -140,6 +140,11 @@ def test_extract_url_placeholders(value):
     ("acmecorp.com", "acmecorp.com"),
     ("www.acmecorp.com", "acmecorp.com"),
     ("https://acmecorp.com/team/page#frag", "acmecorp.com"),
+    # Only the "www." prefix is removed, never leading "w" characters.
+    ("https://www.walmart.com", "walmart.com"),
+    ("www.wipro.com", "wipro.com"),
+    ("https://web.com", "web.com"),
+    ("wipro.com", "wipro.com"),
 ])
 def test_extract_domain_from_url(raw, expected):
     assert extract_domain_from_url(raw) == expected
@@ -156,6 +161,10 @@ def test_extract_domain_from_url_bare_garbage_best_effort():
 def test_extract_domain_from_url_garbage_best_effort_except_branch():
     # urlparse() raises ValueError("Invalid IPv6 URL") -> except fallback path.
     assert extract_domain_from_url("https://[::1") == "[::1"
+
+
+def test_extract_domain_from_url_except_branch_keeps_leading_w():
+    assert extract_domain_from_url("www.w[x.com/a") == "w[x.com"
 
 
 # ── hunter_email_count ─────────────────────────────────────────────────────────
@@ -431,6 +440,11 @@ def test_get_all_decision_makers_cross_references_linkedin_outputs(isolated_var,
     ("canadian firms", "Canada"),
     ("germany manufacturers", "Germany"),
     ("german companies", "Germany"),
+    # "us" / "uk" only count as whole words.
+    ("top industrial companies in germany", "Germany"),
+    ("business software firms in canada", "Canada"),
+    ("usa companies", "United States"),
+    ("firms in the us.", "United States"),
 ])
 async def test_extract_location_from_query_keywords(query, expected):
     assert await extract_location_from_query(query) == expected
@@ -498,3 +512,12 @@ async def test_extract_location_from_query_without_llm_config_defaults_to_india(
     monkeypatch.setattr(config, "OPENAI_MODEL", None)
 
     assert await extract_location_from_query("firms in france") == "India"
+
+
+@pytest.mark.asyncio
+async def test_extract_location_from_query_uk_inside_word_is_not_a_match(monkeypatch):
+    monkeypatch.setattr(config, "OPENAI_BASE_URL", None)
+    monkeypatch.setattr(config, "OPENAI_API_KEY", None)
+    monkeypatch.setattr(config, "OPENAI_MODEL", None)
+
+    assert await extract_location_from_query("ukraine exporters") == "India"
