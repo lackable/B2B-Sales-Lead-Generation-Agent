@@ -164,7 +164,9 @@ def test_run_installs_windows_selector_policy_only_on_win32(monkeypatch, isolate
 async def test_main_saves_contacts_under_the_pipeline_run(cli_env, monkeypatch, auth_db):
     monkeypatch.setenv("PIPELINE_RUN_ID", "session-shortlister-1")
     owner_id = _make_run("session-shortlister-1")
-    cli_env["argv"]("--company_name", "Acme Ltd", "--company_website", "https://www.acme.example")
+    cli_env["argv"](
+        "--company_name", "Acme Ltd", "--company_website", "https://www.acme.example", "--location", "India"
+    )
     cli_env["graph"].result = {
         "decision_makers": [
             {"name": "Asha Rao", "position": "CTO", "linkedin_url": "https://linkedin.com/in/asha"},
@@ -177,7 +179,9 @@ async def test_main_saves_contacts_under_the_pipeline_run(cli_env, monkeypatch, 
     # the run id is only used for the database: this process keeps its own session id
     assert FakePipelineLogger.instances[0].session_id != "session-shortlister-1"
     with session_scope() as db:
-        assert db.query(Company).one().domain == "acme.example"
+        company = db.query(Company).one()
+        # --location is the search country, not where the company is, so it is not saved
+        assert (company.domain, company.location) == ("acme.example", None)
         contact = db.query(Contact).one()
         assert (contact.name, contact.updated_by) == ("Asha Rao", owner_id)
 

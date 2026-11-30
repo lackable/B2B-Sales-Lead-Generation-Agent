@@ -21,10 +21,11 @@ XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.s
 async def run_linkedin(req: LinkedInRequest, background_tasks: BackgroundTasks):
     if linkedin_state.status == "running":
         raise HTTPException(409, "LinkedIn Finder is already running")
-    # The LinkedIn step is part of the shortlister run on screen; its contacts are saved under it.
+    # The LinkedIn step is part of the shortlister run on screen and is saved under it. It waits for
+    # that run to finish, so it neither races it on runs.status nor hides its error.
     run_id = shortlister_state.run_id
-    if run_id is None:
-        raise HTTPException(409, "Run the shortlister first: LinkedIn results are saved under its run.")
+    if run_id is None or shortlister_state.status != "done":
+        raise HTTPException(409, "Run the shortlister first: LinkedIn results are saved under its finished run.")
     linkedin_state.reset()
     companies_dicts = [c.model_dump() for c in req.companies]
     background_tasks.add_task(run_linkedin_bg, companies_dicts, run_id, req.concurrency)

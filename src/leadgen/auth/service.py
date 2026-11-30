@@ -167,10 +167,11 @@ class AuthService:
             raise InvalidCredentials(INVALID_CREDENTIALS_MESSAGE)
 
         now = utcnow()
-        # A locked account gets the same answer (and hashing cost) as a wrong password, so the
-        # response does not reveal that the account exists or is locked.
+        # A locked account gets the same answer, hashing cost and per-username rate limit as an
+        # unknown username, so the response does not reveal that the account exists or is locked.
         if user.locked_until is not None and user.locked_until > now:
             passwords.dummy_verify()
+            rate_limit.check_login_failure(normalized)
             raise InvalidCredentials(INVALID_CREDENTIALS_MESSAGE)
 
         if not passwords.verify_password(password, user.password_hash):

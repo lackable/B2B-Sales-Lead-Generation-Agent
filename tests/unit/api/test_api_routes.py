@@ -36,6 +36,8 @@ from leadgen.db import repositories as repo
 from leadgen.db.models import Run
 from leadgen.db.session import session_scope
 
+LINKEDIN_NEEDS_A_FINISHED_RUN = "Run the shortlister first: LinkedIn results are saved under its finished run."
+
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
 
 EXPECTED_HTTP_SURFACE = {
@@ -319,12 +321,28 @@ class TestLinkedInRoutes:
             await linkedin_router.run_linkedin(LinkedInRequest(companies=[COMPANY_DICT]), background)
 
         assert exc_info.value.status_code == 409
-        assert exc_info.value.detail == "Run the shortlister first: LinkedIn results are saved under its run."
+        assert exc_info.value.detail == LINKEDIN_NEEDS_A_FINISHED_RUN
+        assert background.tasks == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shortlister_status", ["running", "error"])
+    async def test_run_needs_the_shortlister_run_to_have_finished(self, api_state_reset, shortlister_status):
+        # Otherwise the LinkedIn step would race the shortlister on runs.status, or hide its error.
+        api_state.shortlister_state.run_id = "session-1"
+        api_state.shortlister_state.status = shortlister_status
+        background = BackgroundTasks()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await linkedin_router.run_linkedin(LinkedInRequest(companies=[COMPANY_DICT]), background)
+
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail == LINKEDIN_NEEDS_A_FINISHED_RUN
         assert background.tasks == []
 
     @pytest.mark.asyncio
     async def test_run_resets_state_and_schedules_the_background_task(self, api_state_reset):
         api_state.shortlister_state.run_id = "session-1"
+        api_state.shortlister_state.status = "done"
         api_state.linkedin_state.status = "done"
         api_state.linkedin_state.error = "old error"
         api_state.linkedin_state.completed_count = 4

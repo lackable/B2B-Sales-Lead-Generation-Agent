@@ -196,6 +196,24 @@ def test_account_locks_after_the_configured_number_of_failures(service, monkeypa
     assert still_locked.value.message == "Invalid username or password."
 
 
+def test_a_locked_account_is_rate_limited_like_an_unknown_username(service, monkeypatch):
+    """Otherwise the 429 that unknown names eventually get would reveal which accounts exist."""
+    from leadgen.auth import rate_limit
+
+    _setup(service)
+    _user(service).locked_until = utcnow() + timedelta(minutes=5)
+    service.db.commit()
+    counted = []
+    monkeypatch.setattr(rate_limit, "check_login_failure", counted.append)
+
+    with pytest.raises(InvalidCredentials):
+        service.login(USERNAME, PASSWORD, CTX)
+    with pytest.raises(InvalidCredentials):
+        service.login("nobody", PASSWORD, CTX)
+
+    assert counted == [normalize_username(USERNAME), "nobody"]
+
+
 def test_lockout_expires_and_the_counter_starts_fresh(service):
     _setup(service)
     user = _user(service)

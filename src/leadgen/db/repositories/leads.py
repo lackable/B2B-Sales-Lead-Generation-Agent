@@ -9,7 +9,7 @@ import math
 import re
 from datetime import timedelta
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.sqlite import insert
@@ -24,7 +24,7 @@ from leadgen.db.models.run_result import RunResult
 EXPORT_CONTACT_WINDOW_DAYS = 60
 
 _PLACEHOLDERS = {"", "NOT FOUND", "N/A", "NONE", "NAN", "NOT AVAILABLE", "—"}
-_LINKEDIN_PROFILE = re.compile(r"linkedin\.com/in/([a-zA-Z0-9%_-]+)", re.IGNORECASE)
+_LINKEDIN_PROFILE = re.compile(r"linkedin\.com/in/([^/?#\s]+)", re.IGNORECASE)
 
 
 # ── normalisers ───────────────────────────────────────────────────────────────
@@ -45,9 +45,12 @@ def normalize_domain(url: Optional[str]) -> Optional[str]:
 
 
 def normalize_linkedin_url(url: Optional[str]) -> Optional[str]:
-    """"linkedin.com/in/<handle>" in lower case, or None when it is not a personal profile URL."""
+    """"linkedin.com/in/<handle>" (decoded, lower case), or None when it is not a personal profile URL.
+
+    Handles may hold any letters (jörg-müller), written plain or percent-encoded.
+    """
     match = _LINKEDIN_PROFILE.search(url or "")
-    return f"linkedin.com/in/{match.group(1).lower()}" if match else None
+    return f"linkedin.com/in/{unquote(match.group(1)).lower()}" if match else None
 
 
 def _usable_domain(website: Optional[str]) -> Optional[str]:
@@ -162,10 +165,12 @@ def save_linkedin_results(
     company_name: str,
     website: str,
     company_linkedin: str,
-    location: str,
     decision_makers: List[Dict[str, Any]],
 ) -> None:
-    """Store one LinkedIn Finder result: the company (by domain) and its decision makers."""
+    """Store one LinkedIn Finder result: the company (by domain) and its decision makers.
+
+    The agent's location is the country it searched in, not where the company is, so it is not stored.
+    """
     domain = _usable_domain(website)
     if domain is None:
         print(f"[DB] Skipping '{company_name}': no website domain.", flush=True)
@@ -176,7 +181,6 @@ def save_linkedin_results(
         name=_clean(company_name) or domain,
         website=_clean(website),
         linkedin_url=_clean(company_linkedin),
-        location=_clean(location),
     )
     _upsert_contacts(db, company_id, decision_makers)
     db.flush()

@@ -353,7 +353,7 @@ automatically (`apiFetch` → `credentials: 'include'`).
 | `GET` | `/shortlister/stream` | SSE stream of the Shortlister run log |
 | `GET` | `/shortlister/status` | Status, parsed companies and latest report path |
 | `GET` | `/shortlister/download` | Download the latest consolidated shortlist workbook |
-| `POST` | `/linkedin/run` | Launch the LinkedIn Finder for a list of companies (409 until a shortlister run is on screen) |
+| `POST` | `/linkedin/run` | Launch the LinkedIn Finder for a list of companies (409 until the shortlister run on screen has finished) |
 | `GET` | `/linkedin/stream` | SSE stream of the LinkedIn Finder run log |
 | `GET` | `/linkedin/status` | Progress counters and the active companies |
 | `GET` | `/linkedin/files` | List per-company contact workbooks |

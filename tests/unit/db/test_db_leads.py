@@ -76,6 +76,9 @@ def test_normalize_domain_only_strips_a_leading_www(raw, expected):
         ("https://www.linkedin.com/in/Asha-Rao/", "linkedin.com/in/asha-rao"),
         ("http://in.linkedin.com/in/asha-rao?trk=x", "linkedin.com/in/asha-rao"),
         ("linkedin.com/in/asha-rao", "linkedin.com/in/asha-rao"),
+        ("https://de.linkedin.com/in/J%C3%B6rg-M%C3%BCller-123/", "linkedin.com/in/jörg-müller-123"),
+        ("https://www.linkedin.com/in/jörg-müller-123", "linkedin.com/in/jörg-müller-123"),
+        ("https://www.linkedin.com/in/jürgen-schmidt#about", "linkedin.com/in/jürgen-schmidt"),
         ("https://www.linkedin.com/company/wipro", None),  # a company page, not a person
         ("N/A", None),
         ("", None),
@@ -162,7 +165,7 @@ def test_reupsert_keeps_existing_facts_and_the_hunter_email(db_session, run):
 
     # The LinkedIn step only knows name, website and LinkedIn; it must not blank the rest.
     repo.leads.save_linkedin_results(
-        db_session, company_name="Wipro Ltd", website="wipro.com", company_linkedin="", location="",
+        db_session, company_name="Wipro Ltd", website="wipro.com", company_linkedin="",
         decision_makers=[_dm(position="Chief Executive")],
     )
     db_session.commit()
@@ -171,6 +174,7 @@ def test_reupsert_keeps_existing_facts_and_the_hunter_email(db_session, run):
     company = db_session.scalars(select(Company)).one()
     contact = db_session.scalars(select(Contact)).one()
     assert (company.name, company.industry, company.summary) == ("Wipro Ltd", "IT Services", "Consulting.")
+    assert company.location == "Bengaluru, India"  # not replaced by the LinkedIn step's search country
     assert company.linkedin_url == "https://www.linkedin.com/company/wipro"
     assert (contact.email, contact.email_verification_status) == ("asha@wipro.com", "valid")
     assert contact.position == "Chief Executive"
@@ -181,7 +185,7 @@ def test_a_resave_without_a_position_keeps_the_known_one(db_session, run):
     db_session.commit()
 
     repo.leads.save_linkedin_results(
-        db_session, company_name="Wipro", website="wipro.com", company_linkedin="", location="",
+        db_session, company_name="Wipro", website="wipro.com", company_linkedin="",
         decision_makers=[_dm(position="")],
     )
     db_session.commit()
@@ -209,7 +213,7 @@ def test_upserts_stamp_updated_at_and_updated_by(db_session, run):
     other = _make_user(db_session, "bob")
     set_actor(db_session, other.id)
     repo.leads.save_linkedin_results(
-        db_session, company_name="Wipro", website="wipro.com", company_linkedin="", location="",
+        db_session, company_name="Wipro", website="wipro.com", company_linkedin="",
         decision_makers=[_dm()],
     )
     db_session.commit()
@@ -286,7 +290,7 @@ def test_parallel_writers_upsert_the_same_company_without_errors(run):
     def _save(index):
         with session_scope() as db:
             repo.leads.save_linkedin_results(
-                db, company_name="Wipro", website="wipro.com", company_linkedin="", location="",
+                db, company_name="Wipro", website="wipro.com", company_linkedin="",
                 decision_makers=[_dm(f"Person {index}", url=f"linkedin.com/in/p{index}")],
             )
 

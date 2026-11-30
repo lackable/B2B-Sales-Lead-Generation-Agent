@@ -126,7 +126,6 @@ async def main():
                 company_name=company_name,
                 website=company_website,
                 company_linkedin=company_linkedin,
-                location=company_location,
                 decision_makers=dms,
             ),
         )
