@@ -9,6 +9,10 @@ from langchain_core.messages import HumanMessage
 
 from leadgen import config
 from leadgen.agents.shortlister import cli
+from leadgen.db import repositories as repo
+from leadgen.db.models import Company, Contact, RunResult
+from leadgen.db.repositories.runs import SAVE_FAILED_EXIT_CODE, SAVE_FAILED_MESSAGE
+from leadgen.db.session import session_scope
 
 
 class CapturingLogger:
@@ -77,6 +81,16 @@ class FakeAsyncSqliteSaver:
                 return False
 
         return _Ctx()
+
+
+def _make_run(run_id):
+    """A user plus a run row in the (already migrated) temp database."""
+    with session_scope() as db:
+        user = repo.users.create(
+            db, username="alice", username_normalized="alice", password_hash="h", recovery_code_hash="r"
+        )
+        repo.runs.create(db, run_id=run_id, user_id=user.id, query="query")
+        return user.id
 
 
 @pytest.fixture
@@ -169,15 +183,18 @@ def test_run_installs_windows_selector_policy_only_on_win32(monkeypatch, isolate
 # ── main(): happy path ─────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_main_runs_graph_with_query_and_reports_summary(cli_env, monkeypatch):
+async def test_main_runs_graph_with_query_and_reports_summary(cli_env, monkeypatch, auth_db):
     monkeypatch.setenv("PIPELINE_RUN_ID", "run-42")
+    owner_id = _make_run("run-42")
     cli_env["argv"]("Indian specialty chemicals above 500 Cr")
 
     result = {
         "verified_companies": [
             {"name": "Acme Chem", "ticker": "ACME", "revenue_ttm": 5_000_000_000.0,
              "website": "https://acme.example", "linkedin_verified": "https://linkedin.com/company/acme",
-             "linkedin_confirmed": True},
+             "linkedin_confirmed": True,
+             "decision_makers": [{"name": "Asha Rao", "position": "CEO",
+                                  "linkedin_url": "https://www.linkedin.com/in/asha-rao"}]},
             # a company with no revenue hit renders "N/A" instead of a formatted number
             {"name": "Beta Ltd", "ticker": "BETA", "revenue_ttm": 0,
              "website": "NOT FOUND", "linkedin_verified": "NOT FOUND",
@@ -220,6 +237,36 @@ async def test_main_runs_graph_with_query_and_reports_summary(cli_env, monkeypat
     assert "Unverified ⚠️" in out
     assert "Rev: N/A" in out
     assert "Total API Cost:     $0.000065" in out
+
+    # results are saved under the run, as its owner; "Beta Ltd" has no website so it is skipped
+    assert "Results saved to the database (run run-42)" in out
+    with session_scope() as db:
+        company = db.query(Company).one()
+        assert (company.domain, company.updated_by) == ("acme.example", owner_id)
+        assert db.query(RunResult).one().revenue == 5_000_000_000.0
+        assert db.query(Contact).one().name == "Asha Rao"
+
+
+@pytest.mark.asyncio
+async def test_main_does_not_save_without_a_run_id(cli_env, monkeypatch):
+    monkeypatch.delenv("PIPELINE_RUN_ID", raising=False)
+    cli_env["argv"]("anything")
+
+    await cli.main()
+
+    assert "PIPELINE_RUN_ID is not set: results are not saved to the database." in cli_env["out"]()
+
+
+@pytest.mark.asyncio
+async def test_main_exits_with_the_save_failed_code_when_saving_fails(cli_env, monkeypatch, auth_db):
+    monkeypatch.setenv("PIPELINE_RUN_ID", "run-that-does-not-exist")
+    cli_env["argv"]("anything")
+
+    with pytest.raises(SystemExit) as exited:
+        await cli.main()
+
+    assert exited.value.code == SAVE_FAILED_EXIT_CODE
+    assert SAVE_FAILED_MESSAGE in cli_env["out"]()
 
 
 @pytest.mark.asyncio

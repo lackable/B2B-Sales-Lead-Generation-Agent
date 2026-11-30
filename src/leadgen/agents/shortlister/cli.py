@@ -17,10 +17,12 @@ from datetime import datetime
 
 from leadgen import config
 from leadgen.agents.shortlister.configuration import Configuration  # noqa: F401  (re-exported for parity)
+from leadgen.agents.persistence import save_run_results
 from leadgen.agents.shortlister.graph import build_graph
 from leadgen.core.telemetry import PipelineLogger
 from leadgen.core.telemetry.log_store import set_logger
 from leadgen.core.telemetry.adapter import setup_logging
+from leadgen.db import repositories as repo
 from langchain_core.messages import HumanMessage
 
 
@@ -93,11 +95,15 @@ async def main():
 
             result = await graph.ainvoke(initial_state, config=runnable_config)
 
+        verified_companies = result.get("verified_companies", [])
+        # Saved first, so a later failure (e.g. printing the summary) cannot lose the leads.
+        run_id = os.getenv("PIPELINE_RUN_ID")
+        save_run_results(run_id, lambda db: repo.leads.save_shortlister_results(db, run_id, verified_companies))
+
         print("\n" + "=" * 80)
         print("🎉 SHORTLISTER PIPELINE COMPLETED SUCCESSFULLY!")
         print("=" * 80)
 
-        verified_companies = result.get("verified_companies", [])
         usage = pipeline_logger.get_token_usage_summary()
         duration_ms = int((time.time() - run_start) * 1000)
 

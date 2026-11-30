@@ -8,18 +8,21 @@ Interactive by default; the API passes the company details as flags::
 
 import argparse
 import asyncio
+import os
 import sys
 import time
 from datetime import datetime
 
 from leadgen import config
 from leadgen.agents.linkedin_finder.graph import build_graph
+from leadgen.agents.persistence import save_run_results
 from leadgen.core.telemetry import (
     PipelineLogger,
     log_print,
     set_logger,
     setup_logging,
 )
+from leadgen.db import repositories as repo
 
 
 def _bootstrap_logger(session_id: str):
@@ -114,6 +117,19 @@ async def main():
         log_print("==================================================")
 
         dms = result.get("decision_makers", [])
+        # The API runs this agent for the shortlister run on screen; PIPELINE_RUN_ID names that run.
+        # It is not this process's session id: that keeps its own log and state files.
+        save_run_results(
+            os.getenv("PIPELINE_RUN_ID"),
+            lambda db: repo.leads.save_linkedin_results(
+                db,
+                company_name=company_name,
+                website=company_website,
+                company_linkedin=company_linkedin,
+                location=company_location,
+                decision_makers=dms,
+            ),
+        )
         usage = pipeline_logger.get_token_usage_summary()
         duration_ms = int((time.time() - run_start) * 1000)
 
