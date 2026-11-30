@@ -31,6 +31,9 @@ from leadgen.api.schemas import (
     StoreEmailRequest,
 )
 from leadgen.auth.csrf import OriginCheckMiddleware
+from leadgen.db import repositories as repo
+from leadgen.db.models import Run
+from leadgen.db.session import session_scope
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
 
@@ -308,7 +311,19 @@ class TestLinkedInRoutes:
         assert background.tasks == []
 
     @pytest.mark.asyncio
+    async def test_run_needs_a_shortlister_run_on_screen(self, api_state_reset):
+        background = BackgroundTasks()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await linkedin_router.run_linkedin(LinkedInRequest(companies=[COMPANY_DICT]), background)
+
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail == "Run the shortlister first: LinkedIn results are saved under its run."
+        assert background.tasks == []
+
+    @pytest.mark.asyncio
     async def test_run_resets_state_and_schedules_the_background_task(self, api_state_reset):
+        api_state.shortlister_state.run_id = "session-1"
         api_state.linkedin_state.status = "done"
         api_state.linkedin_state.error = "old error"
         api_state.linkedin_state.completed_count = 4
@@ -327,7 +342,7 @@ class TestLinkedInRoutes:
         assert len(background.tasks) == 1
         task = background.tasks[0]
         assert task.func is runner_module.run_linkedin_bg
-        assert task.args == ([COMPANY_DICT], 3)
+        assert task.args == ([COMPANY_DICT], "session-1", 3)
         assert task.kwargs == {}
 
     @pytest.mark.asyncio
@@ -440,7 +455,11 @@ class TestShortlisterRoutes:
         assert background.tasks == []
 
     @pytest.mark.asyncio
-    async def test_run_resets_state_and_starts_a_visualizer_run(self, api_state_reset, monkeypatch, isolated_var):
+    async def test_run_resets_state_and_starts_a_visualizer_run(self, api_state_reset, monkeypatch, auth_db):
+        with session_scope() as db:
+            user = repo.users.create(
+                db, username="alice", username_normalized="alice", password_hash="h", recovery_code_hash="r"
+            )
         api_state.shortlister_state.status = "done"
         api_state.shortlister_state.error = "old error"
         started = {}
@@ -452,7 +471,9 @@ class TestShortlisterRoutes:
         monkeypatch.setattr(shortlister_router.visualizer_broker, "begin_run", fake_begin_run)
         background = BackgroundTasks()
 
-        result = await shortlister_router.run_shortlister(ShortlisterRequest(query="indian it companies"), background)
+        result = await shortlister_router.run_shortlister(
+            ShortlisterRequest(query="indian it companies"), background, user
+        )
 
         assert result["status"] == "started"
         run_id = result["run_id"]
@@ -460,6 +481,11 @@ class TestShortlisterRoutes:
         assert started == {"run_id": run_id, "log_path": config.LOGS_DIR / f"run_{run_id}.jsonl"}
         assert api_state.shortlister_state.status == "idle"
         assert api_state.shortlister_state.error is None
+        assert api_state.shortlister_state.run_id == run_id
+        with session_scope() as db:
+            run = db.get(Run, run_id)
+            assert (run.user_id, run.query, run.status) == (user.id, "indian it companies", "running")
+            assert run.updated_by == user.id
 
         assert len(background.tasks) == 1
         task = background.tasks[0]

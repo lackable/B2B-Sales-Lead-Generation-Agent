@@ -22,6 +22,10 @@ from leadgen.api.runner import (
     stream_subprocess,
 )
 from leadgen.api.state import AgentState, linkedin_state, shortlister_state, ws_log_clients
+from leadgen.db import repositories as repo
+from leadgen.db.models import Run
+from leadgen.db.repositories.runs import SAVE_FAILED_EXIT_CODE, SAVE_FAILED_MESSAGE
+from leadgen.db.session import session_scope
 
 SHORTLISTER_HEADERS = [
     "Company Name", "Ticker", "Industry", "Revenue (TTM)", "Net Income (TTM)",
@@ -57,6 +61,23 @@ def _touch(path, mtime=None):
     if mtime is not None:
         os.utime(path, (mtime, mtime))
     return path
+
+
+@pytest.fixture
+def db_run(auth_db):
+    """A migrated temp database holding one user and the run ``run-1`` (status running)."""
+    with session_scope() as db:
+        user = repo.users.create(
+            db, username="alice", username_normalized="alice", password_hash="h", recovery_code_hash="r"
+        )
+        repo.runs.create(db, run_id="run-1", user_id=user.id, query="query")
+    return "run-1"
+
+
+def _run_row(run_id="run-1"):
+    with session_scope() as db:
+        run = db.get(Run, run_id)
+        return run.status, run.error
 
 
 def _write_report(path):
@@ -207,7 +228,7 @@ def test_newest_shortlister_report_ignores_temp_files(isolated_var):
 # ── run_shortlister_bg ─────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_run_shortlister_bg_success(isolated_var, api_state_reset, monkeypatch):
+async def test_run_shortlister_bg_success(isolated_var, api_state_reset, monkeypatch, db_run):
     report = _write_report(config.SHORTLISTER_OUTPUT_DIR / "report_consolidated_run.xlsx")
 
     async def fake_stream(state, cmd, cwd, stdin_input=None, prefix=None, env_overrides=None):
@@ -224,7 +245,7 @@ async def test_run_shortlister_bg_success(isolated_var, api_state_reset, monkeyp
     q = asyncio.Queue()
     shortlister_state.log_queues.append(q)
 
-    await run_shortlister_bg("top software companies", "run-123")
+    await run_shortlister_bg("top software companies", db_run)
 
     assert shortlister_state.status == "done"
     assert shortlister_state.user_query == "top software companies"
@@ -233,12 +254,13 @@ async def test_run_shortlister_bg_success(isolated_var, api_state_reset, monkeyp
     assert [c["company_name"] for c in shortlister_state.companies] == ["Acme Ltd"]
     assert shortlister_state.error is None
 
-    done.assert_awaited_once_with("run-123", "done", None)
+    done.assert_awaited_once_with("run-1", "done", None)
     assert None in _drain(q)
+    assert _run_row() == ("done", None)
 
 
 @pytest.mark.asyncio
-async def test_run_shortlister_bg_failure_sets_error(isolated_var, api_state_reset, monkeypatch):
+async def test_run_shortlister_bg_failure_sets_error(isolated_var, api_state_reset, monkeypatch, db_run):
     async def fake_stream(state, cmd, cwd, stdin_input=None, prefix=None, env_overrides=None):
         return 1
 
@@ -250,11 +272,32 @@ async def test_run_shortlister_bg_failure_sets_error(isolated_var, api_state_res
     done = AsyncMock()
     monkeypatch.setattr(runner.visualizer_broker, "mark_process_done", done)
 
-    await run_shortlister_bg("query", "run-1")
+    await run_shortlister_bg("query", db_run)
 
     assert shortlister_state.status == "error"
     assert shortlister_state.error == "Process exited with code 1"
     done.assert_awaited_once_with("run-1", "error", "Process exited with code 1")
+    assert _run_row() == ("error", "Process exited with code 1")
+
+
+@pytest.mark.asyncio
+async def test_run_shortlister_bg_reports_a_database_save_failure(isolated_var, api_state_reset, monkeypatch, db_run):
+    async def fake_stream(state, cmd, cwd, stdin_input=None, prefix=None, env_overrides=None):
+        assert env_overrides == {"PIPELINE_RUN_ID": "run-1"}
+        return SAVE_FAILED_EXIT_CODE
+
+    async def fake_location(query):
+        return "India"
+
+    monkeypatch.setattr(runner, "stream_subprocess", fake_stream)
+    monkeypatch.setattr(runner, "extract_location_from_query", fake_location)
+    monkeypatch.setattr(runner.visualizer_broker, "mark_process_done", AsyncMock())
+
+    await run_shortlister_bg("query", db_run)
+
+    assert shortlister_state.status == "error"
+    assert shortlister_state.error == SAVE_FAILED_MESSAGE
+    assert _run_row() == ("error", SAVE_FAILED_MESSAGE)
 
 
 # ── run_linkedin_bg ────────────────────────────────────────────────────────────
@@ -264,10 +307,11 @@ def _company(name, linkedin="", website="", location="India"):
 
 
 @pytest.mark.asyncio
-async def test_run_linkedin_bg_builds_argv(api_state_reset, monkeypatch):
+async def test_run_linkedin_bg_builds_argv(api_state_reset, monkeypatch, db_run):
     calls = []
 
     async def fake_stream(state, cmd, cwd, stdin_input=None, prefix=None, env_overrides=None):
+        assert env_overrides == {"PIPELINE_RUN_ID": "run-1"}  # contacts are saved under the shortlister run
         calls.append(cmd)
         return 0
 
@@ -277,8 +321,9 @@ async def test_run_linkedin_bg_builds_argv(api_state_reset, monkeypatch):
         _company("Acme", linkedin="https://linkedin.com/company/acme", website="https://acme.com"),
         _company("Beta", linkedin="NOT FOUND", website="https://beta.com"),
     ]
-    await run_linkedin_bg(companies, concurrency=2)
+    await run_linkedin_bg(companies, db_run, concurrency=2)
 
+    assert _run_row() == ("done", None)
     assert linkedin_state.status == "done"
     assert linkedin_state.total_count == 2
     assert linkedin_state.completed_count == 2
@@ -298,7 +343,7 @@ async def test_run_linkedin_bg_builds_argv(api_state_reset, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_run_linkedin_bg_uses_shortlister_location_fallback(api_state_reset, monkeypatch):
+async def test_run_linkedin_bg_uses_shortlister_location_fallback(api_state_reset, monkeypatch, db_run):
     calls = []
 
     async def fake_stream(state, cmd, cwd, stdin_input=None, prefix=None, env_overrides=None):
@@ -308,20 +353,20 @@ async def test_run_linkedin_bg_uses_shortlister_location_fallback(api_state_rese
     monkeypatch.setattr(runner, "stream_subprocess", fake_stream)
     shortlister_state.extracted_location = "Canada"
 
-    await run_linkedin_bg([{"company_name": "Acme", "website": ""}], concurrency=1)
+    await run_linkedin_bg([{"company_name": "Acme", "website": ""}], db_run, concurrency=1)
 
     acme = next(cmd for cmd in calls if "Acme" in cmd)
     assert acme[acme.index("--location") + 1] == "Canada"
 
 
 @pytest.mark.asyncio
-async def test_run_linkedin_bg_all_failures_set_error(api_state_reset, monkeypatch):
+async def test_run_linkedin_bg_all_failures_set_error(api_state_reset, monkeypatch, db_run):
     async def fake_stream(state, cmd, cwd, stdin_input=None, prefix=None, env_overrides=None):
         return 1
 
     monkeypatch.setattr(runner, "stream_subprocess", fake_stream)
     companies = [_company("Acme"), _company("Beta")]
-    await run_linkedin_bg(companies, concurrency=1)
+    await run_linkedin_bg(companies, db_run, concurrency=1)
 
     assert linkedin_state.status == "error"
     assert linkedin_state.error == (
@@ -331,21 +376,35 @@ async def test_run_linkedin_bg_all_failures_set_error(api_state_reset, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_run_linkedin_bg_partial_failure_is_done_with_error(api_state_reset, monkeypatch):
+async def test_run_linkedin_bg_partial_failure_is_done_with_error(api_state_reset, monkeypatch, db_run):
     async def fake_stream(state, cmd, cwd, stdin_input=None, prefix=None, env_overrides=None):
         return 0 if cmd[cmd.index("--company_name") + 1] == "Acme" else 1
 
     monkeypatch.setattr(runner, "stream_subprocess", fake_stream)
     companies = [_company("Acme"), _company("Beta")]
-    await run_linkedin_bg(companies, concurrency=1)
+    await run_linkedin_bg(companies, db_run, concurrency=1)
 
     assert linkedin_state.status == "done"
     assert linkedin_state.error == "Completed with errors in 1 company(ies): 'Beta' (exit code 1)"
     assert linkedin_state.completed_count == 2
+    assert _run_row() == ("done", linkedin_state.error)
 
 
 @pytest.mark.asyncio
-async def test_run_linkedin_bg_respects_concurrency_semaphore(api_state_reset, monkeypatch):
+async def test_run_linkedin_bg_database_save_failure_fails_the_step(api_state_reset, monkeypatch, db_run):
+    async def fake_stream(state, cmd, cwd, stdin_input=None, prefix=None, env_overrides=None):
+        return 0 if cmd[cmd.index("--company_name") + 1] == "Acme" else SAVE_FAILED_EXIT_CODE
+
+    monkeypatch.setattr(runner, "stream_subprocess", fake_stream)
+    await run_linkedin_bg([_company("Acme"), _company("Beta")], db_run, concurrency=1)
+
+    assert linkedin_state.status == "error"
+    assert linkedin_state.error.startswith(f"{SAVE_FAILED_MESSAGE} Companies: Beta.")
+    assert _run_row() == ("error", linkedin_state.error)
+
+
+@pytest.mark.asyncio
+async def test_run_linkedin_bg_respects_concurrency_semaphore(api_state_reset, monkeypatch, db_run):
     active = 0
     max_active = 0
 
@@ -359,7 +418,7 @@ async def test_run_linkedin_bg_respects_concurrency_semaphore(api_state_reset, m
 
     monkeypatch.setattr(runner, "stream_subprocess", fake_stream)
     companies = [_company(f"C{i}") for i in range(4)]
-    await run_linkedin_bg(companies, concurrency=1)
+    await run_linkedin_bg(companies, db_run, concurrency=1)
 
     assert max_active == 1
     assert linkedin_state.completed_count == 4

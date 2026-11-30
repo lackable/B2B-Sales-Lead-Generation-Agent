@@ -7,6 +7,10 @@ from sqlalchemy.orm import Session
 from leadgen.db.base import set_actor
 from leadgen.db.models.run import Run
 
+# Exit code of an agent process whose results could not be written to the database.
+SAVE_FAILED_EXIT_CODE = 3
+SAVE_FAILED_MESSAGE = "Could not save results to the database."
+
 
 def create(db: Session, *, run_id: str, user_id: str, query: str) -> Run:
     """Insert a run in the ``running`` state and flush."""
