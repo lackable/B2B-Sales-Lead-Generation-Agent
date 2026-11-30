@@ -176,6 +176,20 @@ def test_reupsert_keeps_existing_facts_and_the_hunter_email(db_session, run):
     assert contact.position == "Chief Executive"
 
 
+def test_a_resave_without_a_position_keeps_the_known_one(db_session, run):
+    repo.leads.save_shortlister_results(db_session, "session-1", [_company(contacts=[_dm(position="CEO")])])
+    db_session.commit()
+
+    repo.leads.save_linkedin_results(
+        db_session, company_name="Wipro", website="wipro.com", company_linkedin="", location="",
+        decision_makers=[_dm(position="")],
+    )
+    db_session.commit()
+    db_session.expire_all()
+
+    assert db_session.scalars(select(Contact)).one().position == "CEO"
+
+
 def test_the_same_person_can_be_a_contact_at_two_companies(db_session, run):
     repo.leads.save_shortlister_results(
         db_session, "session-1",
