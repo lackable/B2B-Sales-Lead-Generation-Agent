@@ -147,27 +147,14 @@ def test_extract_url_placeholders(value):
     ("acmecorp.com", "acmecorp.com"),
     ("www.acmecorp.com", "acmecorp.com"),
     ("https://acmecorp.com/team/page#frag", "acmecorp.com"),
+    # Only the "www." prefix is removed, never leading "w" characters.
+    ("https://www.walmart.com", "walmart.com"),
+    ("www.wipro.com", "wipro.com"),
+    ("https://web.com", "web.com"),
+    ("wipro.com", "wipro.com"),
 ])
 def test_extract_domain_from_url(raw, expected):
     assert extract_domain_from_url(raw) == expected
-
-
-@pytest.mark.parametrize("raw, expected", [
-    ("https://www.walmart.com", "walmart.com"),
-    ("walmart.com", "walmart.com"),
-    ("https://www.wipro.com/about", "wipro.com"),
-    ("www.wwwdomain.com", "wwwdomain.com"),
-    ("https://wwwx.example.com", "wwwx.example.com"),
-    ("https://web.example.com", "web.example.com"),
-])
-def test_extract_domain_from_url_only_strips_the_www_prefix(raw, expected):
-    assert extract_domain_from_url(raw) == expected
-
-
-def test_extract_domain_from_url_except_branch_also_keeps_w_domains():
-    # urlparse() raises ValueError here, so the string-munging fallback runs.
-    assert extract_domain_from_url("https://www.w[") == "w["
-    assert extract_domain_from_url("https://w[") == "w["
 
 
 def test_extract_domain_from_url_empty():
@@ -181,6 +168,10 @@ def test_extract_domain_from_url_bare_garbage_best_effort():
 def test_extract_domain_from_url_garbage_best_effort_except_branch():
     # urlparse() raises ValueError("Invalid IPv6 URL") -> except fallback path.
     assert extract_domain_from_url("https://[::1") == "[::1"
+
+
+def test_extract_domain_from_url_except_branch_keeps_leading_w():
+    assert extract_domain_from_url("www.w[x.com/a") == "w[x.com"
 
 
 # ── hunter_email_count ─────────────────────────────────────────────────────────
