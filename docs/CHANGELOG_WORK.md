@@ -1,5 +1,14 @@
 # Work Changelog
 
+## 2026-11-30 — Fix domain + location parsing bugs; build the frontend in CI [api, bug, ci]
+
+- Actor: Claude Code
+- Goal: fix the two parsing bugs found during feature planning and make CI build the frontend.
+- Changed: `src/leadgen/api/parsers.py` (`extract_domain_from_url` uses `removeprefix("www.")`; `extract_location_from_query` matches "us"/"usa"/"uk" as whole words), `tests/unit/api/test_api_parsers.py` (regression cases), `.github/workflows/ci.yml` (new `frontend` job: `npm ci` + `npm run build` on Node 22).
+- Why: `lstrip("www.")` sent wrong domains to Hunter (`www.wipro.com` → `ipro.com`) and would corrupt a domain dedup key; "industrial companies in Germany" resolved to United States.
+- Verification: `pytest -q` on Linux — 802 passed, 3 failed (pre-existing Linux-only failures, see `LEARNINGS.md`); `ruff check .` — passed; `npm ci && npm run build` — passed locally.
+- Commit: see branch `claude/fix-domain-location-ci`
+
 ## 2026-09-28 — Local session auth across API, WebSockets and dashboard [auth, security, frontend]
 
 - Actor: Command Code
@@ -9,7 +18,7 @@
 - Why: the API was completely unauthenticated while it spends paid API credits and starts subprocesses; the plan's requirements (username login, first user = admin, recovery codes, HttpOnly cookie) were confirmed with the user beforehand.
 - Verification: `.venv\Scripts\python.exe -m pytest -q` — passed (795 passed, 3 pre-existing warnings); `-m ruff check .` — passed; frontend `npm run lint` (0 errors), `npm test` (3 passed), `npm run build` — passed; API smoke on a scratch database: `/health` 200, `/shortlister/status` 401 → 200 after login, cross-origin POST 403, WebSocket without a cookie closed with 1008; **Selenium walk-through against the live dev servers** (17/17 checks): first run → `/setup` → recovery code dialog → dashboard → logout → case-insensitive login → admin page → create user (temporary password + code) → forced `/change-password` with a rotated code → non-admin bounced from `/admin/users` → recovery-code reset (messy lowercase input) → login with the new password → account page.
 - Follow-up: production still serves the dashboard and API from two origins; the plan's open point about a single-origin reverse proxy with `COOKIE_SECURE=true` remains. The `TASKS.md` list of pre-existing defects is untouched.
-- Commit: uncommitted
+- Commit: `08cdda7` + `b1284d7`
 
 ## 2026-09-26 — Add a 642-test hermetic unit/integration suite [testing]
 

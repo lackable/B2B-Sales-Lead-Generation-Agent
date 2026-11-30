@@ -65,9 +65,9 @@ def extract_domain_from_url(url: str) -> str:
     try:
         parsed = urlparse(url if url.startswith("http") else f"https://{url}")
         host = parsed.hostname or ""
-        return host.lstrip("www.")
+        return host.removeprefix("www.")
     except Exception:
-        return url.replace("https://", "").replace("http://", "").lstrip("www.").split("/")[0]
+        return url.replace("https://", "").replace("http://", "").removeprefix("www.").split("/")[0]
 
 
 # ── Hunter.io ──────────────────────────────────────────────────────────────────
@@ -327,9 +327,10 @@ async def extract_location_from_query(query: str) -> str:
     q_lower = query.lower()
     if "indian" in q_lower or "india" in q_lower:
         return "India"
-    if "us" in q_lower or "united states" in q_lower or "american" in q_lower:
+    # Short country codes must be whole words: "us" is inside "industrial", "uk" inside "ukraine".
+    if re.search(r"\b(us|usa)\b", q_lower) or "united states" in q_lower or "american" in q_lower:
         return "United States"
-    if "uk" in q_lower or "united kingdom" in q_lower or "british" in q_lower:
+    if re.search(r"\buk\b", q_lower) or "united kingdom" in q_lower or "british" in q_lower:
         return "United Kingdom"
     if "canada" in q_lower or "canadian" in q_lower:
         return "Canada"
