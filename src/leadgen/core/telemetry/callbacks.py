@@ -120,10 +120,7 @@ class PipelineLogger(BaseCallbackHandler):
         api_prompt_tokens = token_usage.get("prompt_tokens") or token_usage.get("input_tokens")
         api_completion_tokens = token_usage.get("completion_tokens") or token_usage.get("output_tokens")
 
-        try:
-            encoding = tiktoken.get_encoding("cl100k_base")
-        except Exception:
-            encoding = tiktoken.get_encoding("cl100k_base")
+        encoding = tiktoken.get_encoding("cl100k_base")
 
         calculated_output_tokens = len(encoding.encode(generation)) if generation else 0
         fallback_input = self.run_input_tokens.pop(run_id, 0)
@@ -141,7 +138,7 @@ class PipelineLogger(BaseCallbackHandler):
             "completion_tokens_api": token_usage.get("completion_tokens", 0),
             "prompt_tokens_api": token_usage.get("prompt_tokens", 0),
             "total_tokens_api": token_usage.get("total_tokens", 0),
-            "reasoning_tokens_api": token_usage.get("completion_tokens_details", {}).get("reasoning_tokens", 0),
+            "reasoning_tokens_api": (token_usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0),
             "calculated_output_tokens": calculated_output_tokens,
             "response_preview": response_preview,
             "latency_ms": latency_ms,

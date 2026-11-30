@@ -1,8 +1,6 @@
 """Hermetic unit tests for the Shortlister agent state models and reducers."""
 
 from leadgen.agents.shortlister.state import (
-    ConductResearch,
-    ResearchComplete,
     ResearcherOutputState,
     ScreenerQuery,
     override_reducer,
@@ -99,23 +97,3 @@ def test_researcher_output_state_raw_notes_default_factory_is_fresh_list():
     assert first.raw_notes == []
     assert second.raw_notes == []
     assert first.raw_notes is not second.raw_notes
-
-
-# ── ConductResearch / ResearchComplete ────────────────────────────────────────
-
-
-def test_conduct_research_model_fields():
-    call = ConductResearch(
-        company_name="Acme",
-        website="https://acme.com",
-        research_topic="find the official LinkedIn page",
-    )
-
-    assert call.company_name == "Acme"
-    assert call.website == "https://acme.com"
-    assert call.research_topic == "find the official LinkedIn page"
-    assert call.description is None
-
-
-def test_research_complete_model_has_no_fields():
-    assert ResearchComplete().model_dump() == {}

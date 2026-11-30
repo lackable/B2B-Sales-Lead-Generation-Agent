@@ -1,10 +1,9 @@
-"""Shared LLM helpers: model factory, rate-limit fallback, prompt/token guards."""
+"""Shared LLM helpers: model factory, rate-limit fallback, prompt size guards."""
 
 import asyncio
 from datetime import datetime
 from typing import Any, List
 
-from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 
@@ -24,11 +23,18 @@ class DeploymentManager:
     def get_current_deployment(self) -> str:
         return self.deployments[self.current_index] if self.deployments else ""
 
-    async def switch_deployment(self) -> tuple[str, bool, str]:
+    async def switch_deployment(self, failed_deployment: str = None) -> tuple[str, bool, str]:
+        """Advance to the next deployment.
+
+        With ``failed_deployment`` the index only moves if that deployment is still the current one
+        (compare-and-swap), so parallel tasks that failed on the same model advance it once, not once each.
+        """
         async with self._lock:
             if not self.deployments:
                 return "", True, ""
             prev_deployment = self.deployments[self.current_index]
+            if failed_deployment is not None and prev_deployment != failed_deployment:
+                return prev_deployment, False, failed_deployment
             self.current_index = (self.current_index + 1) % len(self.deployments)
             new_deployment = self.deployments[self.current_index]
             is_full_cycle = (self.current_index == 0)
@@ -119,7 +125,7 @@ async def invoke_model_with_rate_limit_retry(model_or_factory, input_data, max_r
             is_timeout = "timeout" in err_str or "timed out" in err_str or "connection" in err_str or "readtimeout" in err_str
 
             if (is_rate_limit or is_timeout) and attempt < max_retries:
-                new_dep, is_full_cycle, prev_dep = await deployment_manager.switch_deployment()
+                new_dep, is_full_cycle, prev_dep = await deployment_manager.switch_deployment(current_dep)
                 reason = "Rate limit" if is_rate_limit else "Request timeout"
                 if is_full_cycle:
                     emit_event(
@@ -145,31 +151,6 @@ async def invoke_model_with_rate_limit_retry(model_or_factory, input_data, max_r
 def get_today_str() -> str:
     """Get the current date as a string."""
     return datetime.now().strftime("%Y-%m-%d")
-
-
-def remove_up_to_last_ai_message(messages: List[BaseMessage]) -> List[BaseMessage]:
-    """Drop everything up to the last AI message, keeping the seed message in front."""
-    last_ai_idx = -1
-    for i, msg in enumerate(messages):
-        if isinstance(msg, AIMessage):
-            last_ai_idx = i
-
-    if last_ai_idx > 0:
-        return [messages[0]] + messages[last_ai_idx:]
-    return messages
-
-
-def is_token_limit_exceeded(error: Exception, model_name: str) -> bool:
-    error_str = str(error).lower()
-    return "token limit" in error_str or "context length" in error_str
-
-
-def get_model_token_limit(model_name: str) -> int:
-    if not model_name:
-        return 8192
-    if "gpt-5" in model_name or "gpt-4o" in model_name:
-        return 128000
-    return 8192
 
 
 @tool(description="Strategic reflection tool for verification planning")

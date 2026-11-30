@@ -1,5 +1,16 @@
 # Work Changelog
 
+## 2026-11-30 — Review-fix batch: agents, API, telemetry, exporters, scripts, frontend tests, CI [agents, api, frontend, ci, testing]
+
+- Actor: Claude Code
+- Goal: act on two code reviews (agents; API/telemetry/exporters/scripts), close their test gaps, add a frontend test suite, and make CI green on Linux.
+- Changed: agents (`agents/*/cli.py`, `configuration.py`, `graph.py`, `state.py`, `shortlister/{prompts,verifier}.py`, `core/llm.py`, `core/telemetry/callbacks.py`) — CLIs exit 1 on failure/empty input, `session_id` kept through the LinkedIn Finder graph, India-only market, dead supervisor subgraph and unreachable retry sleeps removed, deprecations fixed; API (`api/{runner,parsers,state,app}.py`, `routers/{exports,hunter,linkedin,shortlister,ws}.py`) — `/reset` 409 during a run, `/ws/logs` removed, India-only location, Hunter errors → 502 and `unchecked_companies`, `.xlsx`-only downloads, report adopted only if written this run; telemetry/exporters (`core/telemetry/{adapter,handlers,redact,__init__}.py`, `ws_broadcaster.py` deleted, `core/exporters/builder.py` dead pivot code removed, `core/clients/bright_data.py`, `config.py`) — no rotation, token counts visible, `scrub_secrets`; scripts/tooling (`scripts/pivot_export.py`, `scripts/print_brightdata_tools.py`, `Makefile`, `pyproject.toml`); frontend (`LinkedInPanel.jsx`, `LogStream.jsx`, `DashboardPage.jsx`, `ExcelExportButton.jsx`, `vite.config.js`, `package.json`, new `*.test.*` files, `src/test/`); CI (`.github/workflows/ci.yml` frontend job); tests under `tests/unit/**`.
+- Implementation: three parallel lanes (agents; API/telemetry/exporters/scripts; frontend) plus a lead who fixed the CI win32 tests, added `scrub_secrets`, merged PR #3 (`88680b6`) and ran the final offline verification. Decisions taken with the user are in ADR-2026-11-30-1.
+- Why: the reviews found a crashed run reported as done (exit 0), mixed-up output files (`*_default_session`), Hunter 401s logging the user out, unknown email counts treated as "no emails", and a frontend that had no tests; CI was red on Linux.
+- Verification: offline full suite (`unshare -n`, empty `TIKTOKEN_CACHE_DIR`) — 928 passed, 1 failed (`test_db_repositories.py::test_create_assigns_an_id_and_defaults`, pre-existing, left to the auth/db session); baseline before the batch was 792 passed, 3 failed; `ruff check .` — clean; frontend `npm test` — 22 files / 312 tests passed; `npx oxlint` — 3 pre-existing warnings; `npm run build` — OK.
+- Follow-up: auth/db review findings A1–A18 and the db timestamp CI failure are handed to the auth/db session; `npm audit` reports 3 high-severity advisories in existing vite 8.2.0 / nanoid / source-map-js (untouched).
+- Commit: `220d306`, `4be5570`, `f6a453e`, `4e1246e`, `19e9293`, `9420656`, merge `88680b6`
+
 ## 2026-11-30 — Fix domain + location parsing bugs; build the frontend in CI [api, bug, ci]
 
 - Actor: Claude Code

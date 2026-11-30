@@ -2,6 +2,7 @@
 
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import pytest
 from fastapi import BackgroundTasks, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
+from sqlalchemy.exc import SQLAlchemyError
 from sse_starlette.sse import EventSourceResponse
 
 from leadgen import config
@@ -215,9 +217,9 @@ class TestAppSurface:
         assert route_pairs(router_module.router) == expected
 
     def test_websocket_paths_are_included_routers(self):
-        assert websocket_paths(app_module.app) == {"/ws/logs": "ws_logs", "/ws/visualizer": "ws_visualizer"}
-        assert websocket_paths(app_module.create_app()) == {"/ws/logs": "ws_logs", "/ws/visualizer": "ws_visualizer"}
-        assert [route.path for route in ws_router.router.routes] == ["/ws/visualizer", "/ws/logs"]
+        assert websocket_paths(app_module.app) == {"/ws/visualizer": "ws_visualizer"}
+        assert websocket_paths(app_module.create_app()) == {"/ws/visualizer": "ws_visualizer"}
+        assert [route.path for route in ws_router.router.routes] == ["/ws/visualizer"]
 
     def test_openapi_does_not_leak_websocket_paths(self):
         assert "/ws/logs" not in app_module.app.openapi()["paths"]
@@ -237,6 +239,7 @@ class TestAppSurface:
             "allow_credentials": True,
             "allow_methods": ["*"],
             "allow_headers": ["*"],
+            "expose_headers": ["Content-Disposition"],
         }
 
     def test_module_level_app_has_cors_and_csrf_configured_too(self):
@@ -264,6 +267,19 @@ class TestAppSurface:
         assert [path.is_dir() for path in created] == [True] * len(created)
 
 
+    @pytest.mark.asyncio
+    async def test_lifespan_keeps_serving_when_the_session_purge_fails(self, isolated_var, monkeypatch, capsys):
+        def failing_purge(self):
+            raise SQLAlchemyError("database is locked")
+
+        monkeypatch.setattr(app_module.AuthService, "purge_sessions", failing_purge)
+
+        async with app_module.lifespan(app_module.app) as yielded:
+            assert yielded is None
+
+        assert "[WARN] Could not purge expired sessions: database is locked" in capsys.readouterr().out
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Health + reset
 # ──────────────────────────────────────────────────────────────────────────────
@@ -274,7 +290,7 @@ class TestHealthAndReset:
 
     @pytest.mark.asyncio
     async def test_reset_clears_both_agent_states(self, api_state_reset):
-        api_state.shortlister_state.status = "running"
+        api_state.shortlister_state.status = "done"
         api_state.shortlister_state.user_query = "indian it companies"
         api_state.shortlister_state.extracted_location = "India"
         api_state.linkedin_state.status = "error"
@@ -289,6 +305,23 @@ class TestHealthAndReset:
         assert api_state.linkedin_state.status == "idle"
         assert api_state.linkedin_state.error is None
         assert api_state.linkedin_state.current_company is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("running", ["shortlister", "linkedin"])
+    async def test_reset_is_refused_while_a_run_is_in_progress(self, api_state_reset, running):
+        busy = getattr(api_state, f"{running}_state")
+        busy.status = "running"
+        busy.user_query = "keep me"
+        busy.log_buffer.append("a line")
+
+        with pytest.raises(HTTPException) as exc_info:
+            await exports_router.reset_all()
+
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail == "A run is in progress. Wait for it to finish before resetting."
+        assert busy.status == "running"
+        assert busy.user_query == "keep me"
+        assert busy.log_buffer == ["a line"]
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -402,12 +435,35 @@ class TestLinkedInRoutes:
         assert Path(traversed.path) == target
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["notes.txt", "agent_state_x.json", "folder.xlsx", ".."])
+    async def test_download_refuses_non_xlsx_files_and_directories(self, runtime_dirs, name):
+        (config.LINKEDIN_OUTPUT_DIR / "notes.txt").write_text("secret", encoding="utf-8")
+        (config.LINKEDIN_OUTPUT_DIR / "agent_state_x.json").write_text("{}", encoding="utf-8")
+        (config.LINKEDIN_OUTPUT_DIR / "folder.xlsx").mkdir()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await linkedin_router.linkedin_download_file(name)
+
+        assert exc_info.value.status_code == 404
+
+    @pytest.mark.asyncio
     async def test_download_missing_file_raises_404(self, runtime_dirs):
         with pytest.raises(HTTPException) as exc_info:
             await linkedin_router.linkedin_download_file("nope.xlsx")
 
         assert exc_info.value.status_code == 404
         assert exc_info.value.detail == "File 'nope.xlsx' not found"
+
+    @pytest.mark.asyncio
+    async def test_decision_makers_workbook_parsing_runs_off_the_event_loop(self, monkeypatch):
+        threads = []
+        monkeypatch.setattr(
+            linkedin_router, "get_all_decision_makers", lambda: threads.append(threading.get_ident()) or []
+        )
+
+        await linkedin_router.get_decision_makers()
+
+        assert threads and threads[0] != threading.get_ident()
 
     @pytest.mark.asyncio
     async def test_decision_makers_endpoint_wraps_the_parser_output(self, monkeypatch):
@@ -457,7 +513,8 @@ class TestShortlisterRoutes:
         assert result["status"] == "started"
         run_id = result["run_id"]
         assert re.fullmatch(r"session-\d{8}-\d{6}-[0-9a-f]{6}", run_id)
-        assert started == {"run_id": run_id, "log_path": config.LOGS_DIR / f"run_{run_id}.jsonl"}
+        # The agents write their JSONL to config.LOG_DIR (which LOG_DIR may override), so tail that.
+        assert started == {"run_id": run_id, "log_path": Path(config.LOG_DIR) / f"run_{run_id}.jsonl"}
         assert api_state.shortlister_state.status == "idle"
         assert api_state.shortlister_state.error is None
 
@@ -465,6 +522,41 @@ class TestShortlisterRoutes:
         task = background.tasks[0]
         assert task.func is runner_module.run_shortlister_bg
         assert task.args == ("indian it companies", run_id)
+
+    @pytest.mark.asyncio
+    async def test_run_tails_the_directory_the_agents_actually_write_to(
+        self, api_state_reset, monkeypatch, isolated_var
+    ):
+        custom = isolated_var / "custom-agent-logs"
+        monkeypatch.setattr(config, "LOG_DIR", str(custom))
+        started = {}
+
+        async def fake_begin_run(run_id, log_path):
+            started["log_path"] = log_path
+
+        monkeypatch.setattr(shortlister_router.visualizer_broker, "begin_run", fake_begin_run)
+
+        result = await shortlister_router.run_shortlister(ShortlisterRequest(query="q"), BackgroundTasks())
+
+        assert started["log_path"] == custom / f"run_{result['run_id']}.jsonl"
+
+    @pytest.mark.asyncio
+    async def test_a_relative_log_dir_resolves_against_the_repo_root_like_the_agents(
+        self, api_state_reset, monkeypatch, isolated_var
+    ):
+        # Agents run with cwd = ROOT_DIR, so a relative LOG_DIR is relative to the repo root.
+        monkeypatch.setattr(config, "LOG_DIR", "rel-logs")
+        monkeypatch.setattr(config, "ROOT_DIR", isolated_var)
+        started = {}
+
+        async def fake_begin_run(run_id, log_path):
+            started["log_path"] = log_path
+
+        monkeypatch.setattr(shortlister_router.visualizer_broker, "begin_run", fake_begin_run)
+
+        result = await shortlister_router.run_shortlister(ShortlisterRequest(query="q"), BackgroundTasks())
+
+        assert started["log_path"] == isolated_var / "rel-logs" / f"run_{result['run_id']}.jsonl"
 
     @pytest.mark.asyncio
     async def test_status_reports_the_exact_payload(self, api_state_reset):
@@ -584,6 +676,122 @@ class TestHunterRoutes:
 
         assert runtime_exc.value.status_code == 500
         assert runtime_exc.value.detail == "Hunter API error: hunter exploded"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "hunter_reply, expected_detail",
+        [
+            ({"errors": [{"id": "authentication_failed", "code": 401, "details": "Invalid API key"}]}, "Invalid API key"),
+            ({"errors": [{"id": "too_many_requests", "code": 429}]}, "too_many_requests"),
+            ({"errors": "plain text failure"}, "plain text failure"),
+        ],
+    )
+    async def test_find_email_turns_hunter_errors_into_502_never_401(self, monkeypatch, hunter_reply, expected_detail):
+        monkeypatch.setattr(hunter_router, "find_email_by_linkedin", lambda **kwargs: hunter_reply)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await hunter_router.hunter_find_email(HunterEmailRequest(linkedin_url="janedoe"))
+
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.detail == expected_detail
+
+    @pytest.mark.asyncio
+    async def test_find_email_passes_through_a_successful_non_error_body(self, monkeypatch):
+        reply = {"status_code": 200, "data": {"email": None}}
+        monkeypatch.setattr(hunter_router, "find_email_by_linkedin", lambda **kwargs: reply)
+
+        assert await hunter_router.hunter_find_email(HunterEmailRequest(linkedin_url="janedoe")) == reply
+
+    @pytest.mark.asyncio
+    async def test_find_email_passes_through_a_reply_that_is_not_an_object(self, monkeypatch):
+        monkeypatch.setattr(hunter_router, "find_email_by_linkedin", lambda **kwargs: ["unexpected", "list"])
+
+        assert await hunter_router.hunter_find_email(HunterEmailRequest(linkedin_url="janedoe")) == [
+            "unexpected",
+            "list",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_find_email_scrubs_api_keys_out_of_the_500_detail(self, monkeypatch):
+        def raising(**kwargs):
+            raise RuntimeError("404 for url: https://api.hunter.io/v2/email-finder?linkedin_handle=x&api_key=SECRETKEY123")
+
+        monkeypatch.setattr(hunter_router, "find_email_by_linkedin", raising)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await hunter_router.hunter_find_email(HunterEmailRequest(linkedin_url="janedoe"))
+
+        assert exc_info.value.status_code == 500
+        assert "SECRETKEY123" not in exc_info.value.detail
+        assert "api_key=***" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    async def test_email_count_endpoint_reports_an_unknown_count_as_null(self, monkeypatch):
+        monkeypatch.setattr(hunter_router, "hunter_email_count", lambda domain: None)
+
+        assert await hunter_router.hunter_email_count_endpoint("acme.com") == {"domain": "acme.com", "count": None}
+
+    @pytest.mark.asyncio
+    async def test_smart_enrich_does_not_call_an_unknown_count_empty(self, monkeypatch, api_state_reset):
+        finder_calls = []
+        counts = {"acme.com": 5, "down.com": None, "": None}
+        monkeypatch.setattr(hunter_router, "hunter_email_count", lambda domain: counts[domain])
+        monkeypatch.setattr(
+            hunter_router,
+            "find_email_by_linkedin",
+            lambda **kwargs: finder_calls.append(kwargs["full_name"]) or {"data": {"email": "a@acme.com", "score": 9}},
+        )
+        request = HunterSmartEnrichRequest(
+            decision_makers=[
+                {"id": "dm-1", "name": "Jane", "linkedin_url": "https://linkedin.com/in/jane",
+                 "company_name": "Acme", "company_website": "https://acme.com"},
+                {"id": "dm-2", "name": "Down Person", "linkedin_url": "https://linkedin.com/in/down",
+                 "company_name": "Down Co", "company_website": "https://down.com"},
+                {"id": "dm-3", "name": "Nowebsite Person", "linkedin_url": "https://linkedin.com/in/nw",
+                 "company_name": "Nowebsite Co", "company_website": ""},
+            ]
+        )
+
+        result = await hunter_router.hunter_smart_enrich(request)
+
+        assert finder_calls == ["Jane"]
+        assert [entry["id"] for entry in result["enriched"]] == ["dm-1"]
+        assert result["no_indexed_dm_ids"] == []
+        assert result["skipped_companies"] == []
+        assert result["unchecked_companies"] == ["Down Co", "Nowebsite Co"]
+
+    @pytest.mark.asyncio
+    async def test_smart_enrich_lists_every_company_without_a_website(self, monkeypatch, api_state_reset):
+        monkeypatch.setattr(hunter_router, "hunter_email_count", lambda domain: None)
+        request = HunterSmartEnrichRequest(
+            decision_makers=[
+                {"id": f"dm-{i}", "name": f"P{i}", "linkedin_url": "", "company_name": name, "company_website": ""}
+                for i, name in enumerate(["Alpha Ltd", "Beta Ltd", "Alpha Ltd", "Gamma Ltd"])
+            ]
+        )
+
+        result = await hunter_router.hunter_smart_enrich(request)
+
+        assert result["unchecked_companies"] == ["Alpha Ltd", "Beta Ltd", "Gamma Ltd"]
+
+    @pytest.mark.asyncio
+    async def test_smart_enrich_never_prints_the_api_key_from_a_finder_error(self, monkeypatch, capsys, api_state_reset):
+        monkeypatch.setattr(hunter_router, "hunter_email_count", lambda domain: 5)
+
+        def raising(**kwargs):
+            raise RuntimeError("Max retries exceeded with url: /v2/email-finder?linkedin_handle=x&api_key=SECRETKEY123")
+
+        monkeypatch.setattr(hunter_router, "find_email_by_linkedin", raising)
+        request = HunterSmartEnrichRequest(
+            decision_makers=[{"id": "dm-1", "name": "Jane", "linkedin_url": "https://linkedin.com/in/jane",
+                              "company_name": "Acme", "company_website": "https://acme.com"}]
+        )
+
+        await hunter_router.hunter_smart_enrich(request)
+
+        out = capsys.readouterr().out
+        assert "Error for Jane" in out
+        assert "SECRETKEY123" not in out
 
     @pytest.mark.asyncio
     async def test_email_count_endpoint_returns_the_domain_and_count(self, monkeypatch):
@@ -772,6 +980,44 @@ class TestExportRoutes:
         assert isinstance(response, FileResponse)
         assert Path(response.path) == export
         assert response.media_type == exports_router.XLSX_MEDIA_TYPE
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["..", ".", "notes.txt", "folder.xlsx"])
+    async def test_download_export_refuses_directories_and_non_xlsx_files(self, runtime_dirs, name):
+        (config.EXPORTS_DIR / "notes.txt").write_text("secret", encoding="utf-8")
+        (config.EXPORTS_DIR / "folder.xlsx").mkdir()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await exports_router.download_export(name)
+
+        assert exc_info.value.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_consolidated_export_parses_workbooks_off_the_event_loop(
+        self, api_state_reset, runtime_dirs, monkeypatch
+    ):
+        threads = []
+        monkeypatch.setattr(
+            exports_router, "get_all_decision_makers", lambda: threads.append(threading.get_ident()) or []
+        )
+        monkeypatch.setattr(exports_router, "build_export_xlsx", lambda *args: b"x")
+
+        await exports_router.export_consolidated()
+
+        assert threads and threads[0] != threading.get_ident()
+
+    @pytest.mark.asyncio
+    async def test_consolidated_export_defaults_the_location_to_india(self, api_state_reset, runtime_dirs, monkeypatch):
+        api_state.shortlister_state.extracted_location = ""
+        seen = []
+        monkeypatch.setattr(exports_router, "get_all_decision_makers", lambda: [])
+        monkeypatch.setattr(
+            exports_router, "build_export_xlsx", lambda companies, location, dms, emails: seen.append(location) or b"x"
+        )
+
+        await exports_router.export_consolidated()
+
+        assert seen == ["India"]
 
     @pytest.mark.asyncio
     async def test_consolidated_export_streams_the_workbook_and_saves_a_copy(

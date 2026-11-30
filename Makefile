@@ -14,7 +14,7 @@ endif
 .PHONY: help install dev-api dev-web test lint format clean
 
 help:
-	@echo "install   - editable install with dev extras into $(VENV)"
+	@echo "install   - create $(VENV) and do an editable install with dev extras into it"
 	@echo "dev-api   - run the FastAPI orchestrator on http://localhost:8000"
 	@echo "dev-web   - run the Vite dev server on http://localhost:5173"
 	@echo "test      - run the pytest suite"
@@ -22,7 +22,8 @@ help:
 	@echo "format    - ruff check --fix"
 
 install:
-	$(PY) -m pip install -e ".[dev]"
+	$(PY) -m venv $(VENV)
+	$(PY_RUN) -m pip install -e ".[dev]"
 
 dev-api:
 	$(PY_RUN) -m uvicorn leadgen.api.app:app --host 0.0.0.0 --port 8000 --reload

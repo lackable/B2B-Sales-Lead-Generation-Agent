@@ -112,6 +112,7 @@ def test_run_prepares_dirs_and_runs_main(monkeypatch, isolated_var):
     def fake_asyncio_run(coro):
         coro.close()  # never awaited on purpose — keep the warning out of the log
         calls.append("run")
+        return 0
 
     monkeypatch.setattr(asyncio, "run", fake_asyncio_run)
 
@@ -120,8 +121,22 @@ def test_run_prepares_dirs_and_runs_main(monkeypatch, isolated_var):
 
     monkeypatch.setattr(cli, "main", fake_main)
 
-    cli.run()
+    cli.run()  # exit code 0 raises no SystemExit
     assert calls == ["dirs", "run"]
+
+
+def test_run_exits_with_the_exit_code_main_returned(monkeypatch, isolated_var):
+    monkeypatch.setattr(config, "ensure_runtime_dirs", lambda: None)
+
+    async def failing_main():
+        return 1
+
+    monkeypatch.setattr(cli, "main", failing_main)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.run()
+
+    assert excinfo.value.code == 1
 
 
 def test_run_installs_windows_selector_policy_only_on_win32(monkeypatch, isolated_var):
@@ -133,10 +148,14 @@ def test_run_installs_windows_selector_policy_only_on_win32(monkeypatch, isolate
 
     monkeypatch.setattr(asyncio, "run", fake_asyncio_run)
     monkeypatch.setattr(asyncio, "set_event_loop_policy", applied.append)
+    # The policy class only exists on Windows builds of CPython; stub it so the
+    # simulated win32 branch runs on every OS.
+    selector_policy = object()
+    monkeypatch.setattr(asyncio, "WindowsSelectorEventLoopPolicy", lambda: selector_policy, raising=False)
 
     monkeypatch.setattr(cli.sys, "platform", "win32")
     cli.run()
-    assert len(applied) == 1
+    assert applied == [selector_policy]
 
     applied.clear()
     monkeypatch.setattr(cli.sys, "platform", "darwin")
@@ -160,7 +179,7 @@ async def test_main_runs_graph_from_flags(cli_env):
         ]
     }
 
-    await cli.main()
+    assert await cli.main() == 0
 
     session_id = FakePipelineLogger.instances[0].session_id
     assert session_id.startswith("session-")
@@ -279,7 +298,7 @@ async def test_main_stops_when_interactive_company_name_is_empty(cli_env, monkey
     cli_env["argv"]()
     monkeypatch.setattr("builtins.input", lambda prompt="": "   ")
 
-    await cli.main()
+    assert await cli.main() == 1
 
     assert cli_env["graph"].calls == []
     assert FakePipelineLogger.instances == []
@@ -294,7 +313,7 @@ async def test_main_reports_graph_errors(cli_env):
     cli_env["argv"]("--company_name", "Acme Ltd")
     cli_env["graph"].error = ValueError("serpapi quota")
 
-    await cli.main()
+    assert await cli.main() == 1
 
     types = cli_env["logger"].types()
     assert types == ["pipeline_start", "pipeline_error"]

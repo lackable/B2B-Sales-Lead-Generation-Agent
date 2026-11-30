@@ -1,29 +1,25 @@
 """
 Custom logging handlers for the pipeline logging system.
 
-Three handlers are registered by setup_logging():
+Two handlers are registered by setup_logging():
 
-1. StructuredFileHandler  — writes JSON Lines to a rotating file (indefinite retention).
+1. StructuredFileHandler  — writes JSON Lines to one file per run (never rotated, indefinite retention).
 2. CentralLogHandler      — HTTP-POSTs batches to a Loki/Elastic endpoint (env-driven).
-3. WebSocketQueueHandler  — puts JSON strings into the ws_queue singleton for live streaming.
 
-All handlers serialise the record using _build_envelope() which enforces the
-canonical event envelope and applies API-key redaction before emission.
+Both serialise the record using _build_envelope() which enforces the canonical event
+envelope and applies API-key redaction before emission.
 """
 
 import json
 import logging
-import logging.handlers
 import os
 import threading
-import time
 import uuid
 from datetime import datetime, timezone
 from itertools import count
 from typing import Optional
 
 from leadgen.core.telemetry.redact import redact
-from leadgen.core.telemetry.ws_broadcaster import ws_queue
 
 SCHEMA_VERSION = "1.1"
 _event_sequence = count(1)
@@ -38,7 +34,7 @@ def _build_envelope(record: logging.LogRecord) -> dict:
       - agent       : str
       - run_id      : str
       - event_type  : str
-      - data        : dict  (event-specific payload, will be redacted)
+      - data        : dict  (event-specific payload, redacted and scrubbed of URL secrets)
       - component   : str   (defaults to record.name)
       - correlation_id : str | None
     """
@@ -79,45 +75,23 @@ def _build_envelope(record: logging.LogRecord) -> dict:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 1. Rotating JSONL file handler
+# 1. JSONL file handler
 # ─────────────────────────────────────────────────────────────────────────────
 
-class StructuredFileHandler(logging.handlers.RotatingFileHandler):
+class StructuredFileHandler(logging.FileHandler):
     """
-    Writes one JSON-encoded envelope per line to a rotating log file.
+    Writes one JSON-encoded envelope per line to the run's log file.
 
-    maxBytes=50 MB  — rotate when a shard reaches 50 MB.
-    backupCount=0   — keep ALL shards (indefinite retention).
+    The file is never rotated: the visualizer broker tails it by byte offset, so a
+    rollover would silently break the live view. Every run gets its own file.
     """
 
     def __init__(self, log_file: str):
         os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
-        super().__init__(
-            filename=log_file,
-            maxBytes=50 * 1024 * 1024,  # 50 MB
-            backupCount=0,               # keep everything
-            encoding="utf-8",
-            delay=True,
-        )
+        super().__init__(filename=log_file, encoding="utf-8", delay=True)
 
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            envelope = _build_envelope(record)
-            line = json.dumps(envelope, default=str, ensure_ascii=False) + "\n"
-            # Bypass RotatingFileHandler.emit() to control the exact line written.
-            self.acquire()
-            try:
-                if self.shouldRollover(record):
-                    self.doRollover()
-                stream = self.stream
-                if stream is None:
-                    stream = self._open()
-                stream.write(line)
-                stream.flush()
-            finally:
-                self.release()
-        except Exception:
-            self.handleError(record)
+    def format(self, record: logging.LogRecord) -> str:
+        return json.dumps(_build_envelope(record), default=str, ensure_ascii=False)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -131,17 +105,19 @@ class CentralLogHandler(logging.Handler):
     Silently no-ops if CENTRAL_LOG_URL is not set in the environment.
     Batching is controlled by CENTRAL_LOG_BATCH_SIZE (default 50) and
     CENTRAL_LOG_FLUSH_INTERVAL_S (default 5 s).
-    Uses a background daemon thread for the flush so the agent is never blocked.
+    Uses a background daemon thread for the flush so the agent is never blocked:
+    emit() only buffers (and wakes that thread once a batch is full), so a slow
+    or unreachable server cannot stall the logging thread or the exit drain.
     """
 
     def __init__(self):
         super().__init__()
         self._url: Optional[str] = os.getenv("CENTRAL_LOG_URL", "").strip() or None
-        self._batch_size: int = int(os.getenv("CENTRAL_LOG_BATCH_SIZE", "50"))
-        self._flush_interval: float = float(os.getenv("CENTRAL_LOG_FLUSH_INTERVAL_S", "5"))
+        self._batch_size: int = int(os.getenv("CENTRAL_LOG_BATCH_SIZE", "").strip() or "50")
+        self._flush_interval: float = float(os.getenv("CENTRAL_LOG_FLUSH_INTERVAL_S", "").strip() or "5")
         self._buffer: list = []
         self._lock = threading.Lock()
-        self._last_flush = time.monotonic()
+        self._wake = threading.Event()
 
         if self._url:
             t = threading.Thread(target=self._flush_loop, daemon=True)
@@ -154,21 +130,20 @@ class CentralLogHandler(logging.Handler):
             envelope = _build_envelope(record)
             with self._lock:
                 self._buffer.append(envelope)
-                should_flush = (
-                    len(self._buffer) >= self._batch_size
-                    or time.monotonic() - self._last_flush >= self._flush_interval
-                )
-            if should_flush:
-                self._flush()
+                batch_full = len(self._buffer) >= self._batch_size
+            if batch_full:
+                self._wake.set()
         except Exception:
             self.handleError(record)
 
     def _flush_loop(self) -> None:
         while True:
-            time.sleep(self._flush_interval)
-            self._flush()
+            self._wake.wait(self._flush_interval)
+            self._wake.clear()
+            self.flush()
 
-    def _flush(self) -> None:
+    def flush(self) -> None:
+        """Send whatever is still buffered (also called when logging shuts down)."""
         if not self._url:
             return
         with self._lock:
@@ -176,7 +151,6 @@ class CentralLogHandler(logging.Handler):
                 return
             batch = self._buffer[:]
             self._buffer.clear()
-            self._last_flush = time.monotonic()
 
         try:
             import urllib.request
@@ -191,25 +165,3 @@ class CentralLogHandler(logging.Handler):
             urllib.request.urlopen(req, timeout=5)
         except Exception:
             pass  # Central log server is best-effort; never crash the agent
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 3. WebSocket queue handler
-# ─────────────────────────────────────────────────────────────────────────────
-
-class WebSocketQueueHandler(logging.Handler):
-    """
-    Serialises each log record as a JSON string and puts it onto ws_queue
-    (the asyncio.Queue read by the FastAPI WebSocket broadcaster).
-
-    Non-blocking: if the queue is full the record is silently dropped so the
-    agent is never stalled by a slow or disconnected browser client.
-    """
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            envelope = _build_envelope(record)
-            line = json.dumps(envelope, default=str, ensure_ascii=False)
-            ws_queue.put_nowait(line)
-        except Exception:
-            pass  # Never crash the agent due to logging

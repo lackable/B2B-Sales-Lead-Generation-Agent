@@ -51,11 +51,11 @@ The **B2B Sales Lead Generation Bot Suite** combines two autonomous **LangGraph 
 ### 🔍 1. LinkedIn Finder Agent (`leadgen.agents.linkedin_finder`)
 - Built with **LangGraph StateGraph** architecture for resilient, stateful execution.
 - Integrates any **OpenAI-compatible endpoint** (`OPENAI_BASE_URL` / `OPENAI_MODEL`) for intelligent query expansion and contact evaluation.
-- Leverages **Bright Data MCP** (`streamable_http`) and **SerpAPI** for stealthy LinkedIn profile discovery and data extraction.
-- Stores state checkpoints in SQLite (`var/data/linkedin.db`).
+- Leverages **Bright Data MCP** (`sse` transport; the API key is appended as `token=` to `BRIGHT_DATA_MCP_URL`) and **SerpAPI** for stealthy LinkedIn profile discovery and data extraction.
+- Run from its CLI it keeps graph state in memory (`MemorySaver`), so nothing is checkpointed to disk; `var/data/linkedin.db` is used only when the graph is built with its default checkpointer.
 
 ### 🎯 2. Shortlister Agent (`leadgen.agents.shortlister`)
-- Evaluates candidate companies and leads against strict quantitative qualification criteria.
+- Evaluates candidate companies and leads against strict quantitative qualification criteria. **India only**: queries are for Indian NSE/BSE-listed companies (the market is forced to `india` and the location is always `India`).
 - Integrates **Selenium WebDriver** for headless page inspection and data harvesting.
 - Leverages financial screeners (`tradingview-screener`, `financedatabase`, `yfinance`) for market and revenue qualification.
 - Runs the LinkedIn Finder agent as a native in-process subgraph — no module swapping, just an import.
@@ -68,7 +68,7 @@ The **B2B Sales Lead Generation Bot Suite** combines two autonomous **LangGraph 
 
 ### ⚡ 4. FastAPI Orchestrator Backend (`leadgen.api`)
 - Runs agent pipelines in asynchronous subprocesses without blocking the event loop.
-- **Teed Logging & WebSockets**: Broadcasts agent execution events and stdout live to connected UI clients.
+- **Teed Logging**: streams agent stdout to the UI over SSE and agent telemetry over the `/ws/visualizer` WebSocket.
 - Consolidated export builder turns raw agent output into formatted **Excel (`.xlsx`)** workbooks (Company Overview + Decision Makers).
 
 ### 🖥️ 5. React Real-Time Dashboard (`frontend/`)
@@ -117,10 +117,10 @@ B2B-Sales-Lead-Generation-Agent/
 │   │   ├── exporters/contacts.py        # per-company contact workbook
 │   │   ├── exporters/report.py          # shortlister reports (Excel + JSON)
 │   │   ├── exporters/builder.py         # consolidated 2-sheet API export
-│   │   └── telemetry/                   # structured JSONL + WS telemetry
+│   │   └── telemetry/                   # structured JSONL telemetry
 │   │                                    #   adapter, handlers, callbacks, log_store,
 │   │                                    #   lifecycle, context, registry, redact,
-│   │                                    #   snapshots, ws_broadcaster
+│   │                                    #   snapshots
 │   ├── agents/
 │   │   ├── linkedin_finder/             # graph, state, prompts, schemas, cli
 │   │   └── shortlister/                 # graph, verifier, state, prompts, ticker,
@@ -133,7 +133,7 @@ B2B-Sales-Lead-Generation-Agent/
 │       ├── schemas.py                   # Pydantic request models
 │       ├── visualizer_broker.py         # JSONL tailing → /ws/visualizer
 │       └── routers/                     # auth, admin, shortlister, linkedin,
-│                                        #   hunter, exports, ws, health
+│                                        #   hunter, exports, ws (/ws/visualizer), health
 │
 ├── frontend/                            # Vite + React dashboard UI
 │   └── src/
@@ -149,10 +149,11 @@ B2B-Sales-Lead-Generation-Agent/
 ├── scripts/
 │   ├── find_email.py                    # Hunter.io CLI
 │   ├── print_brightdata_tools.py        # inspect Bright Data MCP tool schemas
-│   └── pivot_export.py                  # filterable decision-maker export
+│   └── pivot_export.py                  # filterable decision-maker export (reads a consolidated report)
 ├── tests/
 │   ├── conftest.py                      # hermetic fixtures (isolated var/, auth DB, authed client)
 │   ├── unit/                            # mirrors src/leadgen: core/, agents/, api/, auth/, db/, scripts/
+│   │                                    #   (frontend tests sit beside the code: frontend/src/**/*.test.*)
 │   └── integration/                     # API endpoint round-trip, telemetry integrity
 ├── docs/architecture/                   # solution flow diagrams
 ├── deploy/                              # Dockerfile
@@ -281,7 +282,7 @@ python -m leadgen.auth disable-user <username>   # deactivate and revoke every s
 ### Common Make targets
 
 ```bash
-make install     # pip install -e ".[dev]"
+make install     # create .venv, then pip install -e ".[dev]" into it
 make dev-api     # uvicorn leadgen.api.app:app --reload
 make dev-web     # cd frontend && npm run dev
 make test        # pytest
@@ -320,7 +321,7 @@ python scripts/print_brightdata_tools.py
 
 ### Decision-Maker Pivot Export
 
-Build a flat, AutoFilter-able sheet from a consolidated shortlister report:
+Build a flat, AutoFilter-able sheet from a consolidated shortlister report (reads the report's "Decision Maker Contacts" sheet in its current grouped layout, plus the older flat one; no pandas needed):
 
 ```bash
 python scripts/pivot_export.py --input var/runs/shortlister/report_consolidated_<timestamp>.xlsx
@@ -358,16 +359,15 @@ automatically (`apiFetch` → `credentials: 'include'`).
 | `GET` | `/linkedin/files` | List per-company contact workbooks |
 | `GET` | `/linkedin/download/{filename}` | Download one contact workbook |
 | `GET` | `/linkedin/decision-makers` | Parsed decision makers across processed companies |
-| `POST` | `/hunter/find-email` | Resolve one LinkedIn handle to an email |
-| `GET` | `/hunter/email-count` | Hunter indexed-email count for a domain (free) |
-| `POST` | `/hunter/smart-enrich` | Batched, domain-gated email enrichment (max 3 per company) |
+| `POST` | `/hunter/find-email` | Resolve one LinkedIn handle to an email; Hunter errors come back as `502` with Hunter's message |
+| `GET` | `/hunter/email-count` | Hunter indexed-email count for a domain (free); `count` is `null` when unknown |
+| `POST` | `/hunter/smart-enrich` | Batched, domain-gated email enrichment (max 3 per company); companies whose count is unknown are listed in `unchecked_companies` and cost no credits |
 | `POST` | `/hunter/store-email` | Cache an email for the consolidated export |
 | `GET` | `/export/consolidated` | Build + download the 2-sheet consolidated export |
 | `GET` | `/export/list` | List previously generated exports |
 | `GET` | `/export/download/{filename}` | Re-download a previous export |
-| `POST` | `/reset` | Reset both agent states |
+| `POST` | `/reset` | Reset both agent states; `409` while a run is in progress |
 | `GET` | `/health` | Liveness probe |
-| `WS` | `/ws/logs` | Structured JSON telemetry stream |
 | `WS` | `/ws/visualizer` | State-graph visualizer event stream |
 
 ---
@@ -377,9 +377,10 @@ automatically (`apiFetch` → `credentials: 'include'`).
 ```bash
 pytest              # unit + integration suites
 ruff check .        # lint
+cd frontend && npm run lint && npm test && npm run build   # oxlint, vitest, vite build
 ```
 
-CI (`.github/workflows/ci.yml`) runs both on every push and pull request.
+CI (`.github/workflows/ci.yml`) runs a backend job (ruff + pytest) and a `frontend` job (oxlint, vitest, build) on every push and pull request.
 
 ---
 
@@ -395,7 +396,7 @@ CI (`.github/workflows/ci.yml`) runs both on every push and pull request.
   matches, and `SameSite=Lax` cookies are not sent cross-site. Keep `APP_DB_URL` on a
   filesystem the API user owns: it holds the credential hashes.
 - **Never Commit `.env` Files**: `.env` files contain active API keys and are listed in `.gitignore`. Always use the root `.env.example` template for deployment.
-- **Redaction**: All logging handlers use `leadgen/core/telemetry/redact.py` to scrub tokens, bearer authorization headers, and API keys before broadcasting to WebSockets.
+- **Redaction**: Telemetry events go through `leadgen/core/telemetry/redact.py` (`redact` masks secret-named fields but keeps token counts; `scrub_secrets` masks `api_key=`/`token=` values in free text). API keys are also scrubbed from subprocess output and error messages.
 - **Data Protection**: Ensure lead generation activities strictly follow applicable local data privacy laws (GDPR, CAN-SPAM, CCPA).
 
 ---

@@ -2,8 +2,10 @@
 """
 Flat, filterable decision-maker export.
 
-INPUT:  a consolidated shortlister report (``report_consolidated_*.xlsx``) whose
-        "Decision Maker Contacts" sheet repeats the company on every contact row.
+INPUT:  a consolidated shortlister report (``report_consolidated_*.xlsx``). Its
+        "Decision Maker Contacts" sheet is read in the grouped layout the report
+        writes today (company banner rows with numbered contact rows below) as well
+        as the older flat layout that repeats the company on every contact row.
 OUTPUT: an Excel workbook with AutoFilter on Company Name, so the built-in
         dropdown can slice the list per company.
 
@@ -17,18 +19,20 @@ import argparse
 import os
 
 import openpyxl
-import pandas as pd
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-# Columns to keep in the pivot (change order here if needed)
-PIVOT_COLS = [
-    "Company Name",
-    "Decision Maker Name",
-    "Decision Maker Position",
-    "Decision Maker LinkedIn",
-    "Location",
-]
+from leadgen.api.parsers import parse_decision_maker_sheet
+
+# Columns to keep in the pivot and the decision-maker field behind each (change order here if needed)
+PIVOT_FIELDS = {
+    "Company Name": "company_name",
+    "Decision Maker Name": "name",
+    "Decision Maker Position": "position",
+    "Decision Maker LinkedIn": "linkedin_url",
+    "Location": "location",
+}
+PIVOT_COLS = list(PIVOT_FIELDS)
 
 FONT = "Arial"
 COLUMN_WIDTHS = {"A": 35, "B": 30, "C": 55, "D": 45, "E": 12}
@@ -36,9 +40,12 @@ COLUMN_WIDTHS = {"A": 35, "B": 30, "C": 55, "D": 45, "E": 12}
 
 def build_pivot(input_file: str, output_file: str, sheet_name: str) -> None:
     # ── READ ────────────────────────────────────────────────
-    df = pd.read_excel(input_file, sheet_name=sheet_name)
-    df = df[PIVOT_COLS].fillna("—")
-    df = df.sort_values("Company Name").reset_index(drop=True)
+    source = openpyxl.load_workbook(input_file)
+    if sheet_name not in source.sheetnames:
+        raise ValueError(f"sheet {sheet_name!r} not found in {input_file} (available: {source.sheetnames})")
+    contacts = parse_decision_maker_sheet(source[sheet_name], os.path.basename(input_file))
+    rows = [{col: contact[field] or "—" for col, field in PIVOT_FIELDS.items()} for contact in contacts]
+    rows.sort(key=lambda row: row["Company Name"].lower())
 
     # ── STYLES ──────────────────────────────────────────────
     header_font = Font(name=FONT, bold=True, size=11, color="FFFFFF")
@@ -63,7 +70,7 @@ def build_pivot(input_file: str, output_file: str, sheet_name: str) -> None:
         cell.font, cell.fill, cell.alignment, cell.border = header_font, header_fill, center, border
 
     # Data rows
-    for ri, (_, row_data) in enumerate(df.iterrows(), 2):
+    for ri, row_data in enumerate(rows, 2):
         for ci, col_name in enumerate(PIVOT_COLS, 1):
             cell = ws.cell(row=ri, column=ci, value=row_data[col_name])
             cell.font, cell.border = data_font, border
@@ -87,7 +94,7 @@ def build_pivot(input_file: str, output_file: str, sheet_name: str) -> None:
     # ── SAVE ────────────────────────────────────────────────
     wb.save(output_file)
     print(f"✓ Saved → {output_file}")
-    print(f"  {len(df)} contacts | {df['Company Name'].nunique()} companies")
+    print(f"  {len(rows)} contacts | {len({row['Company Name'] for row in rows})} companies")
     print("  Open in Excel → click Company Name dropdown → pick company")
 
 

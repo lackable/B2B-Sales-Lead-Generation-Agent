@@ -84,3 +84,28 @@ def test_set_logger_sets_global_and_registers():
     set_logger(logger)
     assert log_store._logger is logger
     assert registry.get_logger() is logger
+
+
+def test_set_logger_still_injects_when_the_registry_fails(monkeypatch):
+    def broken_register(logger):
+        raise RuntimeError("registry unavailable")
+
+    logger = CapturingLogger()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(registry, "register_logger", broken_register)
+        set_logger(logger)  # must not raise
+
+    assert log_store._logger is logger
+
+
+def test_write_event_uses_the_injected_logger_when_the_registry_fails(monkeypatch):
+    def broken_emit(*args, **kwargs):
+        raise RuntimeError("registry unavailable")
+
+    injected = CapturingLogger()
+    monkeypatch.setattr(log_store, "_logger", injected)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(registry, "emit_event", broken_emit)
+        LogStore(run_id="r").write_event("node_enter", {"node": "x"})
+
+    assert [event["event_type"] for event in injected.events] == ["node_enter"]

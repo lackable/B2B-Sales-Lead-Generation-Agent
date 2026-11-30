@@ -1,8 +1,8 @@
 """Unit tests for leadgen.core.telemetry.handlers."""
 
-import asyncio
 import json
 import logging
+import logging.handlers
 import uuid
 from datetime import datetime, timezone
 
@@ -12,7 +12,6 @@ from leadgen.core.telemetry import handlers
 from leadgen.core.telemetry.handlers import (
     CentralLogHandler,
     StructuredFileHandler,
-    WebSocketQueueHandler,
     _build_envelope,
 )
 
@@ -49,13 +48,6 @@ def _make_record(**attrs) -> logging.LogRecord:
     for key, value in attrs.items():
         setattr(record, key, value)
     return record
-
-
-@pytest.fixture
-def fresh_ws_queue(monkeypatch):
-    queue = asyncio.Queue(maxsize=2000)
-    monkeypatch.setattr(handlers, "ws_queue", queue)
-    return queue
 
 
 # ── _build_envelope ──────────────────────────────────────────────────────────
@@ -121,6 +113,23 @@ def test_build_envelope_redacts_data():
     assert _build_envelope(record)["data"] == {"api_key": "***", "nested": {"token": "***", "ok": 1}}
 
 
+def test_build_envelope_scrubs_secrets_inside_string_values_recursively():
+    record = _make_record(data={
+        "error": "404 for url: https://serpapi.com/search?q=x&api_key=SECRETKEY123",
+        "nested": {"messages": ["token=TOPSECRET failed", {"deep": "fine&secret=HUSH"}]},
+        "count": 7,
+        "flag": None,
+        "total_tokens": 1234,
+    })
+
+    data = _build_envelope(record)["data"]
+
+    assert data["error"] == "404 for url: https://serpapi.com/search?q=x&api_key=***"
+    assert data["nested"] == {"messages": ["token=*** failed", {"deep": "fine&secret=***"}]}
+    assert (data["count"], data["flag"], data["total_tokens"]) == (7, None, 1234)
+    assert "SECRETKEY123" not in json.dumps(data)
+
+
 def test_build_envelope_sequence_is_monotonically_increasing():
     first = _build_envelope(_make_record())
     second = _build_envelope(_make_record())
@@ -146,13 +155,26 @@ def test_build_envelope_reuses_cached_envelope_even_after_mutation():
 # ── StructuredFileHandler ────────────────────────────────────────────────────
 
 
-def test_structured_file_handler_rotation_config(tmp_path):
+def test_structured_file_handler_never_rotates(tmp_path):
+    # The visualizer broker tails the file by byte offset, so a rollover would silently break it.
     handler = StructuredFileHandler(str(tmp_path / "run.jsonl"))
     try:
-        assert handler.maxBytes == 50 * 1024 * 1024
-        assert handler.backupCount == 0
+        assert not isinstance(handler, logging.handlers.RotatingFileHandler)
     finally:
         handler.close()
+
+
+def test_structured_file_handler_reports_errors_instead_of_raising(tmp_path, monkeypatch):
+    handler = StructuredFileHandler(str(tmp_path / "run.jsonl"))
+    reported = []
+    monkeypatch.setattr(handler, "handleError", reported.append)
+    monkeypatch.setattr(handlers, "_build_envelope", lambda record: (_ for _ in ()).throw(ValueError("bad record")))
+    try:
+        handler.emit(_make_record())
+    finally:
+        handler.close()
+
+    assert len(reported) == 1
 
 
 def test_structured_file_handler_writes_one_json_line_per_record(tmp_path):
@@ -160,6 +182,7 @@ def test_structured_file_handler_writes_one_json_line_per_record(tmp_path):
     handler = StructuredFileHandler(str(log_file))
     try:
         assert log_file.parent.is_dir()
+        assert not log_file.exists()  # delay=True: nothing opened until the first event
         handler.emit(_make_record(event_type="evt1", agent="a", run_id="r"))
         handler.emit(_make_record(event_type="evt2", agent="a", run_id="r"))
         handler.flush()
@@ -175,36 +198,6 @@ def test_structured_file_handler_writes_one_json_line_per_record(tmp_path):
     assert parsed[0]["run_id"] == "r"
 
 
-# ── WebSocketQueueHandler ────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_websocket_queue_handler_puts_json_string(fresh_ws_queue):
-    handler = WebSocketQueueHandler()
-    handler.emit(_make_record(event_type="node_enter", agent="a", run_id="r", data={"k": "v"}))
-
-    item = await asyncio.wait_for(fresh_ws_queue.get(), timeout=1.0)
-    payload = json.loads(item)
-    assert payload["event_type"] == "node_enter"
-    assert payload["agent"] == "a"
-    assert payload["run_id"] == "r"
-    assert payload["data"] == {"k": "v"}
-    assert fresh_ws_queue.empty()
-
-
-@pytest.mark.asyncio
-async def test_websocket_queue_handler_swallows_bad_record(monkeypatch, fresh_ws_queue):
-    def _boom(record):
-        raise ValueError("bad record")
-
-    monkeypatch.setattr(handlers, "_build_envelope", _boom)
-
-    WebSocketQueueHandler().emit(_make_record())
-
-    await asyncio.sleep(0)
-    assert fresh_ws_queue.empty()
-
-
 # ── CentralLogHandler ────────────────────────────────────────────────────────
 
 
@@ -215,13 +208,25 @@ def test_central_log_handler_is_noop_without_url(monkeypatch):
     assert handler._url is None
     handler.emit(_make_record(event_type="evt"))
     assert handler._buffer == []
-    handler._flush()
+    handler.flush()
     assert handler._buffer == []
 
 
 def test_central_log_handler_treats_blank_url_as_unset(monkeypatch):
     monkeypatch.setenv("CENTRAL_LOG_URL", "   ")
     assert CentralLogHandler()._url is None
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_central_log_handler_blank_batch_settings_fall_back_to_defaults(monkeypatch, blank):
+    monkeypatch.delenv("CENTRAL_LOG_URL", raising=False)
+    monkeypatch.setenv("CENTRAL_LOG_BATCH_SIZE", blank)
+    monkeypatch.setenv("CENTRAL_LOG_FLUSH_INTERVAL_S", blank)
+
+    handler = CentralLogHandler()
+
+    assert handler._batch_size == 50
+    assert handler._flush_interval == 5.0
 
 
 def test_central_log_handler_reads_batch_settings(monkeypatch):
@@ -232,3 +237,129 @@ def test_central_log_handler_reads_batch_settings(monkeypatch):
     handler = CentralLogHandler()
     assert handler._batch_size == 7
     assert handler._flush_interval == 2.5
+
+
+class _FakeThread:
+    started = []
+
+    def __init__(self, target=None, daemon=None):
+        self.target = target
+        self.daemon = daemon
+
+    def start(self):
+        _FakeThread.started.append(self)
+
+
+@pytest.fixture
+def central_posts(monkeypatch):
+    """A CentralLogHandler factory whose HTTP posts are captured instead of sent."""
+    import urllib.request
+
+    posts = []
+
+    def fake_urlopen(request, timeout=None):
+        posts.append((request.full_url, request.get_method(), json.loads(request.data), timeout))
+
+    _FakeThread.started = []
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(handlers.threading, "Thread", _FakeThread)
+    monkeypatch.setenv("CENTRAL_LOG_URL", "http://central.test/ingest")
+
+    def make(batch_size="3", interval="5"):
+        monkeypatch.setenv("CENTRAL_LOG_BATCH_SIZE", batch_size)
+        monkeypatch.setenv("CENTRAL_LOG_FLUSH_INTERVAL_S", interval)
+        return CentralLogHandler()
+
+    make.posts = posts
+    return make
+
+
+def test_central_log_handler_posts_a_batch_once_the_batch_size_is_reached(central_posts):
+    handler = central_posts(batch_size="3")
+    assert [t.daemon for t in _FakeThread.started] == [True]  # background flush loop
+
+    handler.emit(_make_record(event_type="one"))
+    handler.emit(_make_record(event_type="two"))
+    assert central_posts.posts == []
+
+    handler.emit(_make_record(event_type="three"))
+    # A full batch only wakes the background sender; emit() itself never posts.
+    assert central_posts.posts == []
+    assert handler._wake.is_set()
+
+    handler.flush()
+
+    [(url, method, body, timeout)] = central_posts.posts
+    assert (url, method, timeout) == ("http://central.test/ingest", "POST", 5)
+    assert [r["event_type"] for r in body["records"]] == ["one", "two", "three"]
+    assert handler._buffer == []
+
+
+def test_central_log_handler_emit_never_posts_on_the_logging_thread(central_posts):
+    # emit() runs on the QueueListener thread that also drains the queue at exit:
+    # a slow central server must not block it once per record.
+    handler = central_posts(batch_size="2", interval="0")
+
+    for i in range(10):
+        handler.emit(_make_record(event_type=f"e{i}"))
+
+    assert central_posts.posts == []
+    assert len(handler._buffer) == 10
+
+
+def test_central_log_handler_flush_sends_whatever_is_buffered(central_posts):
+    handler = central_posts(batch_size="100")
+    handler.emit(_make_record(event_type="tail"))
+    assert central_posts.posts == []
+
+    handler.flush()
+
+    assert [[r["event_type"] for r in post[2]["records"]] for post in central_posts.posts] == [["tail"]]
+    handler.flush()  # nothing left: no empty post
+    assert len(central_posts.posts) == 1
+
+
+def test_central_log_handler_never_raises_when_the_server_is_down(central_posts, monkeypatch):
+    import urllib.request
+
+    def refuse(request, timeout=None):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    handler = central_posts(batch_size="1")
+    handler.emit(_make_record(event_type="lost"))
+
+    handler.flush()  # must not raise
+
+    assert handler._buffer == []
+
+
+def test_central_log_handler_reports_unserialisable_records(central_posts, monkeypatch):
+    handler = central_posts()
+    reported = []
+    monkeypatch.setattr(handler, "handleError", reported.append)
+    monkeypatch.setattr(handlers, "_build_envelope", lambda record: (_ for _ in ()).throw(ValueError("bad")))
+
+    handler.emit(_make_record())
+
+    assert len(reported) == 1
+
+
+def test_central_log_handler_flush_loop_flushes_every_interval(central_posts, monkeypatch):
+    handler = central_posts(batch_size="100", interval="2.5")
+    handler.emit(_make_record(event_type="queued"))
+    waits = []
+
+    def fake_wait(timeout):
+        waits.append(timeout)
+        if len(waits) == 2:
+            raise KeyboardInterrupt  # end the otherwise endless loop
+        return False
+
+    monkeypatch.setattr(handler._wake, "wait", fake_wait)
+
+    with pytest.raises(KeyboardInterrupt):
+        handler._flush_loop()
+
+    assert waits == [2.5, 2.5]
+    assert len(central_posts.posts) == 1

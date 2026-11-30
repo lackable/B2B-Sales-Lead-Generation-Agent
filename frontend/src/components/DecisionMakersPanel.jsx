@@ -149,7 +149,7 @@ export default function DecisionMakersPanel({ linkedinStatus }) {
       }
 
       const { enriched = [], no_indexed_dm_ids = [], total_emails_found = 0,
-              skipped_companies = [], stopped_at_cap_companies = [] } = data;
+              skipped_companies = [], unchecked_companies = [], stopped_at_cap_companies = [] } = data;
 
       // Merge email results for enriched DMs
       const newEmailResults = {};
@@ -177,6 +177,7 @@ export default function DecisionMakersPanel({ linkedinStatus }) {
       const parts = [];
       if (total_emails_found > 0) parts.push(`✅ ${total_emails_found} email${total_emails_found !== 1 ? 's' : ''} found`);
       if (skipped_companies.length > 0) parts.push(`⛔ ${skipped_companies.length} company(s) had no indexed emails`);
+      if (unchecked_companies.length > 0) parts.push(`❔ Could not check: ${unchecked_companies.join(', ')}`);
       if (stopped_at_cap_companies.length > 0) parts.push(`🎯 Capped at 3 for: ${stopped_at_cap_companies.join(', ')}`);
       setSmartProgress(parts.length > 0 ? parts.join(' · ') : 'No emails found.');
 
