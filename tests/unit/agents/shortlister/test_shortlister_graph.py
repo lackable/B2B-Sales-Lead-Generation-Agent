@@ -157,9 +157,11 @@ async def test_query_formulator_forces_the_india_market(monkeypatch, capture_eve
     cmd = await query_formulator({"messages": [HumanMessage(content="US banks")]}, {"configurable": {}})
 
     assert cmd.update["screener_query"].market == "india"
+    assert cmd.update["screener_query"].location == "India"  # also the LinkedIn search location
     summary = capture_events.of("node_exit")[0]["data"]["output_summary"]
     assert summary["market"] == "india"
     assert summary["slots"]["MARKET"] == "india"
+    assert summary["slots"]["LOCATION"] == "India"
     assert "Market:      india" in capsys.readouterr().out
 
 

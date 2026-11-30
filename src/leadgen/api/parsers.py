@@ -321,11 +321,28 @@ def get_all_decision_makers() -> List[Dict]:
     current_companies = {key[0] for key in dm_map} | {
         str(c.get("company_name", "")).strip().lower() for c in shortlister_state.companies
     }
+    # Contacts files are named after their company (core/exporters/contacts.py):
+    # contacts_<safe>_<session>.xlsx, or contacts_<session>-<safe>.xlsx for subgraph runs.
+    safe_names = {
+        "".join(ch for ch in name if ch.isalnum() or ch in (" ", "-", "_")).strip().replace(" ", "_")
+        for name in current_companies if name
+    }
+
+    def _is_current_run_file(filename: str) -> bool:
+        lower = filename.lower()
+        return any(lower.startswith(f"contacts_{s}_") or lower.endswith(f"-{s}.xlsx") for s in safe_names)
+
+    # Every run writes a new file, so read newest first and take each company only from its newest file.
+    covered_companies: set = set()
     linkedin_dir = config.LINKEDIN_OUTPUT_DIR
     if linkedin_dir.exists():
-        for ef in linkedin_dir.glob("contacts_*.xlsx"):
-            if ef.name.startswith("~$"):
-                continue
+        contact_files = sorted(
+            (f for f in linkedin_dir.glob("contacts_*.xlsx") if _is_current_run_file(f.name)),
+            key=lambda f: f.stat().st_mtime,
+            reverse=True,
+        )
+        for ef in contact_files:
+            file_companies: set = set()
             try:
                 wb_link = openpyxl.load_workbook(str(ef), data_only=False)
                 ws_link = wb_link.active
@@ -336,6 +353,9 @@ def get_all_decision_makers() -> List[Dict]:
                     c_n = str(vals.get("Company Name") or "").strip()
                     d_n = str(vals.get("Decision Maker Name") or "").strip()
                     d_li = extract_url(vals.get("Decision Maker LinkedIn"))
+                    if c_n.lower() in covered_companies:
+                        continue  # a newer file already supplied this company
+                    file_companies.add(c_n.lower())
                     key = (c_n.lower(), d_n.lower())
                     if key in dm_map:
                         if not dm_map[key]["linkedin_url"] and d_li:
@@ -353,6 +373,7 @@ def get_all_decision_makers() -> List[Dict]:
                         }
             except Exception:
                 pass
+            covered_companies |= file_companies
 
     dms: List[Dict] = []
     for idx, item in enumerate(dm_map.values(), 1):

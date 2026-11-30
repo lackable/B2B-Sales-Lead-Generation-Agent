@@ -541,6 +541,24 @@ class TestShortlisterRoutes:
         assert started["log_path"] == custom / f"run_{result['run_id']}.jsonl"
 
     @pytest.mark.asyncio
+    async def test_a_relative_log_dir_resolves_against_the_repo_root_like_the_agents(
+        self, api_state_reset, monkeypatch, isolated_var
+    ):
+        # Agents run with cwd = ROOT_DIR, so a relative LOG_DIR is relative to the repo root.
+        monkeypatch.setattr(config, "LOG_DIR", "rel-logs")
+        monkeypatch.setattr(config, "ROOT_DIR", isolated_var)
+        started = {}
+
+        async def fake_begin_run(run_id, log_path):
+            started["log_path"] = log_path
+
+        monkeypatch.setattr(shortlister_router.visualizer_broker, "begin_run", fake_begin_run)
+
+        result = await shortlister_router.run_shortlister(ShortlisterRequest(query="q"), BackgroundTasks())
+
+        assert started["log_path"] == isolated_var / "rel-logs" / f"run_{result['run_id']}.jsonl"
+
+    @pytest.mark.asyncio
     async def test_status_reports_the_exact_payload(self, api_state_reset):
         api_state.shortlister_state.status = "done"
         api_state.shortlister_state.last_excel = "C:/tmp/report.xlsx"
@@ -742,6 +760,39 @@ class TestHunterRoutes:
         assert result["no_indexed_dm_ids"] == []
         assert result["skipped_companies"] == []
         assert result["unchecked_companies"] == ["Down Co", "Nowebsite Co"]
+
+    @pytest.mark.asyncio
+    async def test_smart_enrich_lists_every_company_without_a_website(self, monkeypatch, api_state_reset):
+        monkeypatch.setattr(hunter_router, "hunter_email_count", lambda domain: None)
+        request = HunterSmartEnrichRequest(
+            decision_makers=[
+                {"id": f"dm-{i}", "name": f"P{i}", "linkedin_url": "", "company_name": name, "company_website": ""}
+                for i, name in enumerate(["Alpha Ltd", "Beta Ltd", "Alpha Ltd", "Gamma Ltd"])
+            ]
+        )
+
+        result = await hunter_router.hunter_smart_enrich(request)
+
+        assert result["unchecked_companies"] == ["Alpha Ltd", "Beta Ltd", "Gamma Ltd"]
+
+    @pytest.mark.asyncio
+    async def test_smart_enrich_never_prints_the_api_key_from_a_finder_error(self, monkeypatch, capsys, api_state_reset):
+        monkeypatch.setattr(hunter_router, "hunter_email_count", lambda domain: 5)
+
+        def raising(**kwargs):
+            raise RuntimeError("Max retries exceeded with url: /v2/email-finder?linkedin_handle=x&api_key=SECRETKEY123")
+
+        monkeypatch.setattr(hunter_router, "find_email_by_linkedin", raising)
+        request = HunterSmartEnrichRequest(
+            decision_makers=[{"id": "dm-1", "name": "Jane", "linkedin_url": "https://linkedin.com/in/jane",
+                              "company_name": "Acme", "company_website": "https://acme.com"}]
+        )
+
+        await hunter_router.hunter_smart_enrich(request)
+
+        out = capsys.readouterr().out
+        assert "Error for Jane" in out
+        assert "SECRETKEY123" not in out
 
     @pytest.mark.asyncio
     async def test_email_count_endpoint_returns_the_domain_and_count(self, monkeypatch):

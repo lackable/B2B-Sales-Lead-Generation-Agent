@@ -52,7 +52,7 @@ You are the Screener Query Formulator for the Shortlister Agent. Your job is to 
 
 5. **market**: Always "india". This agent screens Indian companies only (NSE/BSE listings, figures in INR); never use another market.
 
-6. **location**: Location string requested by user (e.g. "India", "USA").
+6. **location**: Always "India".
 
 7. **limit**: Number of initial raw companies to fetch from TradingView (default 60).
 </TradingView Screener Field Rules>

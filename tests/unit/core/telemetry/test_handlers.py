@@ -309,6 +309,11 @@ def test_central_log_handler_posts_a_batch_once_the_batch_size_is_reached(centra
     assert central_posts.posts == []
 
     handler.emit(_make_record(event_type="three"))
+    # A full batch only wakes the background sender; emit() itself never posts.
+    assert central_posts.posts == []
+    assert handler._wake.is_set()
+
+    handler._flush()
 
     [(url, method, body, timeout)] = central_posts.posts
     assert (url, method, timeout) == ("http://central.test/ingest", "POST", 5)
@@ -316,13 +321,16 @@ def test_central_log_handler_posts_a_batch_once_the_batch_size_is_reached(centra
     assert handler._buffer == []
 
 
-def test_central_log_handler_flushes_a_stale_batch_on_the_next_event(central_posts):
-    handler = central_posts(batch_size="100", interval="5")
-    handler._last_flush -= 60
+def test_central_log_handler_emit_never_posts_on_the_logging_thread(central_posts):
+    # emit() runs on the QueueListener thread that also drains the queue at exit:
+    # a slow central server must not block it once per record.
+    handler = central_posts(batch_size="2", interval="0")
 
-    handler.emit(_make_record(event_type="late"))
+    for i in range(10):
+        handler.emit(_make_record(event_type=f"e{i}"))
 
-    assert [[r["event_type"] for r in post[2]["records"]] for post in central_posts.posts] == [["late"]]
+    assert central_posts.posts == []
+    assert len(handler._buffer) == 10
 
 
 def test_central_log_handler_flush_sends_whatever_is_buffered(central_posts):
@@ -345,8 +353,9 @@ def test_central_log_handler_never_raises_when_the_server_is_down(central_posts,
 
     monkeypatch.setattr(urllib.request, "urlopen", refuse)
     handler = central_posts(batch_size="1")
+    handler.emit(_make_record(event_type="lost"))
 
-    handler.emit(_make_record(event_type="lost"))  # must not raise
+    handler.flush()  # must not raise
 
     assert handler._buffer == []
 
@@ -365,17 +374,18 @@ def test_central_log_handler_reports_unserialisable_records(central_posts, monke
 def test_central_log_handler_flush_loop_flushes_every_interval(central_posts, monkeypatch):
     handler = central_posts(batch_size="100", interval="2.5")
     handler.emit(_make_record(event_type="queued"))
-    sleeps = []
+    waits = []
 
-    def fake_sleep(seconds):
-        sleeps.append(seconds)
-        if len(sleeps) == 2:
+    def fake_wait(timeout):
+        waits.append(timeout)
+        if len(waits) == 2:
             raise KeyboardInterrupt  # end the otherwise endless loop
+        return False
 
-    monkeypatch.setattr(handlers.time, "sleep", fake_sleep)
+    monkeypatch.setattr(handler._wake, "wait", fake_wait)
 
     with pytest.raises(KeyboardInterrupt):
         handler._flush_loop()
 
-    assert sleeps == [2.5, 2.5]
+    assert waits == [2.5, 2.5]
     assert len(central_posts.posts) == 1

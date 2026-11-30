@@ -111,7 +111,9 @@ async def hunter_smart_enrich(req: HunterSmartEnrichRequest):
         count = await asyncio.to_thread(hunter_email_count, domain)
         if count is None:
             print(f"[SMART-ENRICH] ❔ {company_label} — email count unavailable, skipping", flush=True)
-            unchecked_companies.append(company_label)
+            # The "" (no website) group mixes several companies: name each one.
+            for name in dict.fromkeys(dm.company_name or domain or "Unknown" for dm in dms):
+                unchecked_companies.append(name)
             continue
         if count == 0:
             print(f"[SMART-ENRICH] ⛔ {company_label} — email count=0, skipping", flush=True)
@@ -154,7 +156,7 @@ async def hunter_smart_enrich(req: HunterSmartEnrichRequest):
                     print(f"[SMART-ENRICH]   — No email for {dm.name}", flush=True)
 
             except Exception as exc:
-                print(f"[SMART-ENRICH]   ⚠️ Error for {dm.name}: {exc}", flush=True)
+                print(f"[SMART-ENRICH]   ⚠️ Error for {dm.name}: {scrub_secrets(str(exc))}", flush=True)
 
         if found >= EMAIL_CAP:
             stopped_at_cap.append(company_label)

@@ -53,7 +53,7 @@ def _extract_company_name_from_research_state(state: dict) -> str:
     return ""
 
 def _extract_research_topic_field(state: dict, label: str) -> str:
-    match = re.search(rf"{label}:\s*(.+)", state.get("research_topic", ""))
+    match = re.search(rf"{label}:[ \t]*(.+)", state.get("research_topic", ""))
     return match.group(1).strip() if match else ""
 
 async def execute_tool_safely(tool, args, config, company_name: str = "", max_retries: int = 3):

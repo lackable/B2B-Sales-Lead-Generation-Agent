@@ -78,6 +78,7 @@ async def query_formulator(state: ShortlisterState, config: RunnableConfig) -> C
 
     query_res: ScreenerQuery = await invoke_model_with_rate_limit_retry(model_fn, [HumanMessage(content=prompt)])
     query_res.market = "india"  # India (NSE/BSE) only, whatever the model answered
+    query_res.location = "India"  # also the LinkedIn Finder search location
 
     _emit("node_exit", {
         "node_name": "query_formulator",

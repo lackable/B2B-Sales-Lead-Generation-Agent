@@ -81,6 +81,13 @@ def test_emit_swallows_failures_of_the_event_pipeline(monkeypatch):
     _emit("tool_start", {"tool_name": "x"})  # must not raise
 
 
+def test_extract_research_topic_field_does_not_read_the_next_line_for_an_empty_value():
+    state = {"research_topic": "Company Name: Acme\nOfficial Website:\nCompany Description: Widgets"}
+
+    assert verifier._extract_research_topic_field(state, "Official Website") == ""
+    assert verifier._extract_research_topic_field(state, "Company Description") == "Widgets"
+
+
 # ── _extract_company_name_from_research_state ─────────────────────────────────
 
 

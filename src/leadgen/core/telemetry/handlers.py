@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import threading
-import time
 import uuid
 from datetime import datetime, timezone
 from itertools import count
@@ -116,7 +115,9 @@ class CentralLogHandler(logging.Handler):
     Silently no-ops if CENTRAL_LOG_URL is not set in the environment.
     Batching is controlled by CENTRAL_LOG_BATCH_SIZE (default 50) and
     CENTRAL_LOG_FLUSH_INTERVAL_S (default 5 s).
-    Uses a background daemon thread for the flush so the agent is never blocked.
+    Uses a background daemon thread for the flush so the agent is never blocked:
+    emit() only buffers (and wakes that thread once a batch is full), so a slow
+    or unreachable server cannot stall the logging thread or the exit drain.
     """
 
     def __init__(self):
@@ -126,7 +127,7 @@ class CentralLogHandler(logging.Handler):
         self._flush_interval: float = float(os.getenv("CENTRAL_LOG_FLUSH_INTERVAL_S", "").strip() or "5")
         self._buffer: list = []
         self._lock = threading.Lock()
-        self._last_flush = time.monotonic()
+        self._wake = threading.Event()
 
         if self._url:
             t = threading.Thread(target=self._flush_loop, daemon=True)
@@ -139,12 +140,9 @@ class CentralLogHandler(logging.Handler):
             envelope = _build_envelope(record)
             with self._lock:
                 self._buffer.append(envelope)
-                should_flush = (
-                    len(self._buffer) >= self._batch_size
-                    or time.monotonic() - self._last_flush >= self._flush_interval
-                )
-            if should_flush:
-                self._flush()
+                batch_full = len(self._buffer) >= self._batch_size
+            if batch_full:
+                self._wake.set()
         except Exception:
             self.handleError(record)
 
@@ -154,7 +152,8 @@ class CentralLogHandler(logging.Handler):
 
     def _flush_loop(self) -> None:
         while True:
-            time.sleep(self._flush_interval)
+            self._wake.wait(self._flush_interval)
+            self._wake.clear()
             self._flush()
 
     def _flush(self) -> None:
@@ -165,7 +164,6 @@ class CentralLogHandler(logging.Handler):
                 return
             batch = self._buffer[:]
             self._buffer.clear()
-            self._last_flush = time.monotonic()
 
         try:
             import urllib.request

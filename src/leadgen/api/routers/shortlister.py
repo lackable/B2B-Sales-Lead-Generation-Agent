@@ -22,7 +22,8 @@ async def run_shortlister(req: ShortlisterRequest, background_tasks: BackgroundT
         raise HTTPException(409, "Shortlister is already running")
     shortlister_state.reset()
     run_id = f"session-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-    log_path = Path(config.LOG_DIR) / f"run_{run_id}.jsonl"
+    # Agents run with cwd = ROOT_DIR, so resolve a relative LOG_DIR the same way.
+    log_path = Path(config.ROOT_DIR) / config.LOG_DIR / f"run_{run_id}.jsonl"
     await visualizer_broker.begin_run(run_id, log_path)
     background_tasks.add_task(run_shortlister_bg, req.query, run_id)
     return {"status": "started", "run_id": run_id}

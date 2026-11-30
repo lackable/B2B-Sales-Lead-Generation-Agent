@@ -3,6 +3,7 @@ session consolidation lookup and decision-maker extraction."""
 
 import json
 import os
+from pathlib import Path
 
 import openpyxl
 import pytest
@@ -523,7 +524,7 @@ def test_get_all_decision_makers_cross_references_linkedin_outputs(isolated_var,
     ws = wb.active
     ws.append(["Company Name", "X", "Y", "Z", "W", "Decision Maker Name", "Decision Maker LinkedIn"])
     ws.append(["Acme Ltd", "", "", "", "", "Jane Doe", "https://linkedin.com/in/from-contacts"])
-    wb.save(linkedin_dir / "contacts_acme.xlsx")
+    wb.save(linkedin_dir / "contacts_Acme_Ltd_session-1.xlsx")
 
     dms = get_all_decision_makers()
     assert len(dms) == 1
@@ -538,7 +539,9 @@ def _write_contacts_file(name, rows):
     ws.append(FLAT_DM_HEADERS)
     for row in rows:
         ws.append(row)
-    wb.save(config.LINKEDIN_OUTPUT_DIR / name)
+    path = config.LINKEDIN_OUTPUT_DIR / name
+    wb.save(path)
+    return path
 
 
 def test_contacts_files_add_new_people_only_for_companies_in_the_current_run(isolated_var, api_state_reset):
@@ -548,14 +551,14 @@ def test_contacts_files_add_new_people_only_for_companies_in_the_current_run(iso
     ])
     shortlister_state.last_excel = str(path)
     shortlister_state.companies = [{"company_name": "Beta Ltd"}]
-    _write_contacts_file("contacts_acme_s1.xlsx", [
+    _write_contacts_file("contacts_Acme_Ltd_session-1.xlsx", [
         ["Acme Ltd", "https://acmecorp.com", "", "Mumbai", "CTO", "Sam New", "https://linkedin.com/in/sam"],
     ])
-    _write_contacts_file("contacts_beta_s1.xlsx", [
+    _write_contacts_file("contacts_Beta_Ltd_session-1.xlsx", [
         ["beta ltd", "https://beta.example.com", "https://linkedin.com/company/beta", "Delhi",
          "CFO", "Bea Fin", "https://linkedin.com/in/bea"],
     ])
-    _write_contacts_file("contacts_old_s0.xlsx", [
+    _write_contacts_file("contacts_Unrelated_Old_Co_session-0.xlsx", [
         ["Unrelated Old Co", "https://old.example.com", "", "Pune", "CEO", "Olga Old", "https://linkedin.com/in/olga"],
     ])
 
@@ -575,17 +578,49 @@ def test_contacts_files_add_new_people_only_for_companies_in_the_current_run(iso
         "name": "Sam New",
         "position": "CTO",
         "linkedin_url": "https://linkedin.com/in/sam",
-        "source_file": "contacts_acme_s1.xlsx",
+        "source_file": "contacts_Acme_Ltd_session-1.xlsx",
         "id": sam["id"],
     }
     assert sorted(d["id"] for d in dms) == ["dm-1", "dm-2", "dm-3"]
+
+
+def test_contacts_files_use_only_the_newest_file_of_each_company(isolated_var, api_state_reset):
+    path = config.SHORTLISTER_OUTPUT_DIR / "report_consolidated_run.xlsx"
+    _write_consolidated_flat(path, [["Acme Ltd", "https://acmecorp.com", "", "Mumbai", "CEO", "Jane Doe", ""]])
+    shortlister_state.last_excel = str(path)
+    old = _write_contacts_file("contacts_Acme_Ltd_session-20260101-000000.xlsx", [
+        ["Acme Ltd", "", "", "Mumbai", "COO", "Olly Older", "https://linkedin.com/in/olly"],
+    ])
+    os.utime(old, (1_000_000, 1_000_000))
+    _write_contacts_file("contacts_Acme_Ltd_session-20261130-000000.xlsx", [
+        ["Acme Ltd", "", "", "Mumbai", "CTO", "Nina Newer", "https://linkedin.com/in/nina"],
+    ])
+
+    assert {d["name"] for d in get_all_decision_makers()} == {"Jane Doe", "Nina Newer"}
+
+
+def test_contacts_files_of_other_companies_are_not_even_opened(isolated_var, api_state_reset, monkeypatch):
+    path = config.SHORTLISTER_OUTPUT_DIR / "report_consolidated_run.xlsx"
+    _write_consolidated_flat(path, [["Acme Ltd", "https://acmecorp.com", "", "Mumbai", "CEO", "Jane Doe", ""]])
+    shortlister_state.last_excel = str(path)
+    _write_contacts_file("contacts_Acme_Ltd_session-1.xlsx", [["Acme Ltd", "", "", "", "CTO", "Sam New", ""]])
+    # Subgraph run for a one-word company: the session id already ends with the name.
+    shortlister_state.companies = [{"company_name": "Zen"}]
+    _write_contacts_file("contacts_session-2-Zen.xlsx", [["Zen", "", "", "", "CFO", "Sub Graph", ""]])
+    _write_contacts_file("contacts_Zeta_Corp_session-1.xlsx", [["Zeta Corp", "", "", "", "CEO", "Zed", ""]])
+    opened = []
+    real_load = parsers.openpyxl.load_workbook
+    monkeypatch.setattr(parsers.openpyxl, "load_workbook", lambda p, **kw: opened.append(Path(p).name) or real_load(p, **kw))
+
+    assert {d["name"] for d in get_all_decision_makers()} == {"Jane Doe", "Sam New", "Sub Graph"}
+    assert "contacts_Zeta_Corp_session-1.xlsx" not in opened
 
 
 def test_contacts_files_skip_blank_and_placeholder_names(isolated_var, api_state_reset):
     path = config.SHORTLISTER_OUTPUT_DIR / "report_consolidated_run.xlsx"
     _write_consolidated_flat(path, [["Acme Ltd", "https://acmecorp.com", "", "Mumbai", "CEO", "Jane Doe", ""]])
     shortlister_state.last_excel = str(path)
-    _write_contacts_file("contacts_acme_s1.xlsx", [
+    _write_contacts_file("contacts_Acme_Ltd_session-1.xlsx", [
         ["Acme Ltd", "", "", "Mumbai", "CTO", "", ""],
         ["Acme Ltd", "", "", "Mumbai", "CTO", "—", ""],
     ])
@@ -598,7 +633,7 @@ def test_contacts_files_that_are_temp_or_corrupt_are_ignored(isolated_var, api_s
     _write_consolidated_flat(path, [["Acme Ltd", "https://acmecorp.com", "", "Mumbai", "CEO", "Jane Doe", ""]])
     shortlister_state.last_excel = str(path)
     config.LINKEDIN_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    (config.LINKEDIN_OUTPUT_DIR / "contacts_broken.xlsx").write_bytes(b"not a workbook")
+    (config.LINKEDIN_OUTPUT_DIR / "contacts_Acme_Ltd_session-2.xlsx").write_bytes(b"not a workbook")
     _write_contacts_file("~$contacts_lock.xlsx", [
         ["Acme Ltd", "", "", "Mumbai", "CTO", "Lock Owner", ""],
     ])
